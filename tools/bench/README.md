@@ -32,7 +32,7 @@ O fim da conta é o retorno do `SDL_RenderPresent`, nos dois clientes. Quem deco
 | Ponto | Quando |
 |---|---|
 | `R` | o pacote chegou inteiro (valor: tamanho) |
-| `D` | a imagem saiu do decoder |
+| `D` | a imagem saiu do decoder; com decodificação na GPU, pode ser só a entrega do trabalho a ela, e aí vale o "packet to card done" |
 | `U` | a textura foi atualizada |
 | `P` | o present retornou |
 | `E` | o cliente recebeu o clique ou a roda |

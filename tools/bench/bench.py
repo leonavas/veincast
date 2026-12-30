@@ -74,6 +74,7 @@ POINTS = [
     ("S, message sent", "link", r"std\.sys\.Net\.send\(to, \w+\)\?", r'\g<0>; veincast.trace("S", 0, 0)'),
     ("the service of S", "link", r"^(pub fn send_all\(.*?)needs \{ (?!.*Stdio)", r"\1" + STDIO),
     ("the service of R and D", "video", r"^(priv fn decode\(.*?)needs \{ (?!.*Stdio)", r"\1" + STDIO),
+    ("the service of D", "video", r"^(priv fn Frame\.hand_over\(.*?)needs \{ (?!.*Stdio)", r"\1" + STDIO),
 ]
 
 
@@ -277,7 +278,7 @@ esac
 
     def connect(self, client):
         end = time.time() + 5
-        while not (self.dir / "up").exists():
+        while not ((self.dir / "up").exists() and (self.dir / "port").exists() and (self.dir / "port").stat().st_size):
             if client.p.poll() is not None or time.time() > end:
                 raise RuntimeError(f"the client did not start the server, see {client.log}")
             time.sleep(0.0005)
