@@ -10,8 +10,7 @@ pub const SIGNALLED: u32 = 0x8004
 pub const CARD: u32 = 0x8005
 
 pub fn notify(kind: u32) needs { sdl.Sdl } {
-    let e = sdl.Event.of_kind(kind)
-    let _ = sdl.Sdl.push_event(mut e.bytes)
+    sdl.notify(kind)
 }
 
 pub fn main() -> u8 {
@@ -174,11 +173,12 @@ priv fn watch(o: Options, about: std.sync.Mutex<About>, card: std.sync.Mutex<vei
     defer if hidden is .Some(s) { s.close() }
     defer if screen is .Some(s) { s.close() }
     let e = sdl.Event.new()
+    let waiter = sdl.Waiter.new()
     let readers: Vec<gpu.Reader> = []
     defer for r in move readers { gpu.Reader.close(move r) }
     if o.software_decoder && !o.no_video { hidden = .Some(prepare(o, card, hyprland, mut readers)?) }
     loop {
-        if !sdl.Sdl.wait_event(mut e.bytes) { return }
+        if !waiter.next(mut e) { return }
         let redraw = false
         let shown = false
         let look = false

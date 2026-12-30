@@ -11,6 +11,7 @@ pub struct Screen {
     /// Of a renderer on the card that decodes, else 0.
     instance: u64 = 0
     surface: u64 = 0
+    gate: Option<gpu.Gate> = .None
     /// The size of the video, before `turns`.
     pub width: u64
     pub height: u64
@@ -36,7 +37,7 @@ priv struct Box { x: f32, y: f32, w: f32, h: f32 }
 pub struct NoWindow { pub what: str }
 
 /// Opens a window that stays hidden until `appear`: this takes a while, and the first picture should not wait.
-pub fn Screen.open(fullscreen: bool, hyprland: bool, card: Option<gpu.Device>) -> Screen needs { sdl.Sdl } fails { NoWindow } {
+pub fn Screen.open(fullscreen: bool, hyprland: bool, card: Option<gpu.Device>) -> Screen needs { sdl.Sdl, gpu.Vk } fails { NoWindow } {
     // Most phones have about this shape. A wrong guess costs a new swapchain.
     let (w, h) = window_size(1080, 2400)
     let flags = sdl.WINDOW_HIDDEN | sdl.WINDOW_RESIZABLE | sdl.WINDOW_HIGH_PIXEL_DENSITY | (if fullscreen { sdl.WINDOW_FULLSCREEN } else { 0 })
@@ -66,7 +67,8 @@ pub fn Screen.open(fullscreen: bool, hyprland: bool, card: Option<gpu.Device>) -
         sdl.Sdl.destroy_window(window)
         fail NoWindow { what }
     }
-    Screen { window, renderer, instance, surface, texture: 0, width: 0, height: 0, part: veincast.bars.Region.whole(0, 0), signal: transfuse.media.Signal {}, turns: 0, fullscreen, hyprland }
+    let gate: Option<gpu.Gate> = if surface != 0 && card is .Some(d) { .Some(gpu.Gate.new(d)) } else { .None }
+    Screen { window, renderer, instance, surface, gate, texture: 0, width: 0, height: 0, part: veincast.bars.Region.whole(0, 0), signal: transfuse.media.Signal {}, turns: 0, fullscreen, hyprland }
 }
 
 /// Shows the window for a picture of which it will show `part`.
@@ -109,13 +111,14 @@ priv fn Screen.drop_textures(mut s: Screen) needs { sdl.Sdl } {
     s.texture = 0
 }
 
-pub fn Screen.close(was: Screen) needs { sdl.Sdl } {
+pub fn Screen.close(was: Screen) needs { sdl.Sdl, gpu.Vk } {
     let s = was
     s.drop_textures()
     if s.red != 0 { sdl.Sdl.destroy_texture(s.red) }
     sdl.Sdl.destroy_renderer(s.renderer)
     if s.surface != 0 { sdl.Sdl.destroy_surface(s.instance, s.surface, 0) }
     sdl.Sdl.destroy_window(s.window)
+    if s.gate is .Some(g) { g.close() }
 }
 
 /// The most a window should take of the desktop.
@@ -217,7 +220,7 @@ priv fn along(f: f32, size: u64) -> i32 { std.num.clamp((f * size.to_f32()).to_i
 
 /// Takes a picture to draw, and uploads it unless it is on the card already. One of a new size needs a new
 /// part too: see `show`.
-pub fn Screen.update(mut s: Screen, f: veincast.video.Frame) needs { sdl.Sdl } fails { NoWindow } {
+pub fn Screen.update(mut s: Screen, f: veincast.video.Frame) needs { sdl.Sdl, gpu.Vk } fails { NoWindow } {
     let on_card = f.card is .Some(_) && s.on_card()
     if f.width != s.width || f.height != s.height || f.signal != s.signal || (s.texture != 0 && on_card != (s.known[0][1] != 0)) {
         s.drop_textures()
@@ -232,6 +235,7 @@ pub fn Screen.update(mut s: Screen, f: veincast.video.Frame) needs { sdl.Sdl } f
             s.known[at] = [p.image, make_texture(s.renderer, f.width, f.height, colorspace(f.signal), p.image)]
         }
         s.texture = s.known[at][1]
+        if s.gate is .Some(g) { let _ = g.await(p) }
         if s.texture == 0 { fail NoWindow { what: sdl.error() } }
         return
     }

@@ -1,20 +1,52 @@
 namespace gpu
 
+/// Holds back what the drawing thread draws after it until the card has decoded a picture, without making
+/// the thread wait.
+@derive(Copy)
+pub struct Gate { queue: u64, submit: u64, at: u64 }
+
+pub fn Gate.new(device: Device) -> Gate needs { Vk } {
+    let queue = 0u64
+    Vk.queue(device.calls.get_queue, device.handle, device.graphics, 0, mut queue)
+    Gate { queue, submit: device.calls.submit, at: Vk.allocate(1, 192) }
+}
+
+pub fn Gate.close(g: Gate) needs { Vk } { Vk.release(g.at) }
+
+/// False if the card refuses.
+pub fn Gate.await(g: Gate, p: Picture) -> bool needs { Vk } {
+    let b = Block { base: g.at, size: 192, bytes: std.bytes.Bytes.with_capacity(192) }
+    let clock = b.next()
+    b.u64(p.clock)
+    let tick = b.next()
+    b.u64(p.tick)
+    // All stages. A wait also holds for everything that the queue gets later.
+    let stages = b.next()
+    b.u32(0x1_0000)
+    let values = b.tagged(1000207003, 0)
+    b.u32(1); b.u64(tick); b.u32(0); b.u64(0)
+    let info = b.tagged(4, values)
+    b.u32(1); b.u64(clock); b.u64(stages); b.u32(0); b.u64(0); b.u32(0); b.u64(0)
+    b.send()
+    Vk.submit(g.submit, g.queue, 1, info, 0) == 0
+}
+
 /// Copies pictures to where the program can read them. It uses the queue that draws, so it belongs to the
 /// thread that does.
-pub struct Reader { device: Device, recorder: Recorder, buffer: Buffer }
+pub struct Reader { device: Device, gate: Gate, recorder: Recorder, buffer: Buffer }
 
 priv const HOST_CACHED: u32 = 0xe
 
 pub fn Reader.new(device: Device) -> Reader needs { Vk } fails { Unavailable } {
     let queue = 0u64
     Vk.queue(device.calls.get_queue, device.handle, device.graphics, 0, mut queue)
-    Reader { device, recorder: Recorder.new(device, device.graphics, queue)?, buffer: Buffer {} }
+    Reader { device, gate: Gate.new(device), recorder: Recorder.new(device, device.graphics, queue)?, buffer: Buffer {} }
 }
 
 pub fn Reader.close(move r: Reader) needs { Vk } {
     if r.buffer.handle != 0 { r.device.free(r.buffer) }
     r.recorder.close(r.device)
+    r.gate.close()
 }
 
 /// The luma of a picture that was not given back yet, its rows one after the other. False, and nothing in
@@ -57,7 +89,7 @@ priv fn Reader.fetch(mut r: Reader, p: Picture) -> bool needs { Vk } {
     let (at, planes) = r.recorder.block.build_copy(p)
     let c = r.device.calls
     let cmd = r.recorder.commands
-    if r.recorder.begin(r.device) != 0 { return false }
+    if !r.gate.await(p) || r.recorder.begin(r.device) != 0 { return false }
     Vk.record(c.barrier, cmd, at[0])
     Vk.copy_out(c.copy_out, cmd, p.image, COPY_FROM, r.buffer.handle, 2, planes)
     Vk.record(c.barrier, cmd, at[1])

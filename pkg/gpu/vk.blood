@@ -133,6 +133,7 @@ struct Calls {
     create_image: u64, destroy_image: u64, image_needs: u64, bind_image: u64
     create_view: u64, destroy_view: u64
     create_fence: u64, destroy_fence: u64, wait_fences: u64, reset_fences: u64
+    create_semaphore: u64, destroy_semaphore: u64
     create_queries: u64, destroy_queries: u64, query_results: u64
     create_pool: u64, destroy_pool: u64, allocate_commands: u64, begin: u64, end: u64, submit: u64
     barrier: u64, copy_image: u64, copy_out: u64, reset_queries: u64, begin_query: u64, end_query: u64
@@ -297,7 +298,9 @@ priv fn open_device(mut b: Block, get: u64, instance: u64, physical: u64, graphi
     let list = b.texts(names)
     let sync = b.tagged(1000314007, 0)
     b.u32(1)
-    let ycbcr = b.tagged(1000156004, sync)
+    let clocks = b.tagged(1000207000, sync)
+    b.u32(1)
+    let ycbcr = b.tagged(1000156004, clocks)
     b.u32(1)
     let info = b.tagged(3, ycbcr)
     b.u32(0); b.u32(2); b.u64(queues); b.u32(0); b.u64(0); b.u32(names.len().to_u32()); b.u64(list); b.u64(0)
@@ -340,6 +343,8 @@ priv fn Calls.load(find: u64, device: u64) -> Calls needs { Vk } {
         destroy_fence: Vk.address(find, device, c_text("vkDestroyFence"))
         wait_fences: Vk.address(find, device, c_text("vkWaitForFences"))
         reset_fences: Vk.address(find, device, c_text("vkResetFences"))
+        create_semaphore: Vk.address(find, device, c_text("vkCreateSemaphore"))
+        destroy_semaphore: Vk.address(find, device, c_text("vkDestroySemaphore"))
         create_queries: Vk.address(find, device, c_text("vkCreateQueryPool"))
         destroy_queries: Vk.address(find, device, c_text("vkDestroyQueryPool"))
         query_results: Vk.address(find, device, c_text("vkGetQueryPoolResults"))
@@ -416,10 +421,11 @@ fn Device.free(d: Device, b: Buffer) needs { Vk } {
     Vk.drop(d.calls.free, d.handle, b.memory, 0)
 }
 
-/// Sends commands to one queue and waits for them.
-struct Recorder { block: Block, queue: u64, pool: u64 = 0, commands: u64 = 0, fence: u64 = 0, fixed: u64 = 0 }
+/// Sends commands to one queue and waits for them. With a `clock`, a timeline semaphore, each `run` also
+/// moves it on by one, which other queues can wait for.
+struct Recorder { clock: u64 = 0, ticks: u64 = 0, block: Block, queue: u64, pool: u64 = 0, commands: u64 = 0, fence: u64 = 0, fixed: u64 = 0 }
 
-fn Recorder.new(d: Device, family: u32, queue: u64) -> Recorder needs { Vk } fails { Unavailable } {
+fn Recorder.new(d: Device, family: u32, queue: u64, clocked: bool = false) -> Recorder needs { Vk } fails { Unavailable } {
     let c = d.calls
     let r = Recorder { block: Block.new(1 << 16), queue, fixed: Vk.allocate(1, 256) }
     let pool_info = r.block.tagged(39, 0)
@@ -428,6 +434,15 @@ fn Recorder.new(d: Device, family: u32, queue: u64) -> Recorder needs { Vk } fai
     r.block.u32(0)
     r.block.send()
     let made = Vk.make(c.create_pool, d.handle, pool_info, 0, mut r.pool) == 0 && Vk.make(c.create_fence, d.handle, fence_info, 0, mut r.fence) == 0
+    if made && clocked {
+        r.block.clear()
+        let timeline = r.block.tagged(1000207002, 0)
+        r.block.u32(1); r.block.u64(0)
+        let info = r.block.tagged(9, timeline)
+        r.block.u32(0)
+        r.block.send()
+        made = Vk.make(c.create_semaphore, d.handle, info, 0, mut r.clock) == 0
+    }
     if made {
         r.block.clear()
         let info = r.block.tagged(40, 0)
@@ -445,8 +460,13 @@ fn Recorder.new(d: Device, family: u32, queue: u64) -> Recorder needs { Vk } fai
     b.u32(1); b.u64(0)
     let list = b.next()
     b.u64(r.commands); b.u64(r.fence)
-    let _ = b.tagged(4, 0)
-    b.u32(0); b.u64(0); b.u64(0); b.u32(1); b.u64(list); b.u32(0); b.u64(0)
+    let _ = b.tagged(4, if clocked { r.fixed + TICK } else { 0 })
+    b.u32(0); b.u64(0); b.u64(0); b.u32(1); b.u64(list); b.u32(if clocked { 1 } else { 0 }); b.u64(r.fixed + TICK + 48)
+    while b.bytes.len() < TICK { b.u8(0) }
+    // `VkTimelineSemaphoreSubmitInfo`, then the semaphore and its next value.
+    let _ = b.tagged(1000207003, 0)
+    b.u32(0); b.u64(0); b.u32(1); b.u64(r.fixed + TICK + 56)
+    b.u64(r.clock); b.u64(0)
     b.send()
     r
 }
@@ -454,19 +474,37 @@ fn Recorder.new(d: Device, family: u32, queue: u64) -> Recorder needs { Vk } fai
 /// The result of Vulkan, 0 if all is well.
 fn Recorder.begin(r: Recorder, d: Device) -> i32 needs { Vk } { Vk.begin(d.calls.begin, r.commands, r.fixed) }
 
-/// Runs what was recorded since `begin`. Gives up after a second.
-fn Recorder.run(r: Recorder, d: Device) -> i32 needs { Vk } {
+/// Where the parts for the clock are in `Recorder.fixed`.
+priv const TICK: u64 = 128
+
+/// Runs what was recorded since `begin`, and waits for it.
+fn Recorder.run(mut r: Recorder, d: Device) -> i32 needs { Vk } {
+    let sent = r.send(d)
+    if sent == 0 { r.wait(d) } else { sent }
+}
+
+/// Runs what was recorded since `begin`.
+fn Recorder.send(mut r: Recorder, d: Device) -> i32 needs { Vk } {
     let c = d.calls
     let fence = r.fixed + 40
     let result = Vk.finish(c.end, r.commands)
     if result == 0 { result = Vk.reset(c.reset_fences, d.handle, 1, fence) }
+    if result == 0 && r.clock != 0 {
+        r.ticks += 1
+        let next = [0u8; 8]
+        for i in 0..8u64 { next[i] = ((r.ticks >> (8 * i).to_u32()) & 255).to_u8() }
+        let _ = Vk.write(r.fixed + TICK + 56, next, 8)
+    }
     if result == 0 { result = Vk.submit(c.submit, r.queue, 1, r.fixed + 48, r.fence) }
-    if result == 0 { result = Vk.wait(c.wait_fences, d.handle, 1, fence, 1, 1_000_000_000) }
     result
 }
 
+/// Waits for what `send` sent, but gives up after a second.
+fn Recorder.wait(r: Recorder, d: Device) -> i32 needs { Vk } { Vk.wait(d.calls.wait_fences, d.handle, 1, r.fixed + 40, 1, 1_000_000_000) }
+
 fn Recorder.close(r: Recorder, d: Device) needs { Vk } {
     Vk.drop(d.calls.destroy_fence, d.handle, r.fence, 0)
+    Vk.drop(d.calls.destroy_semaphore, d.handle, r.clock, 0)
     Vk.drop(d.calls.destroy_pool, d.handle, r.pool, 0)
     Vk.release(r.block.base)
     Vk.release(r.fixed)

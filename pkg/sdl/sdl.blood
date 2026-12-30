@@ -44,6 +44,18 @@ pub shareable extern service Sdl {
     fn destroy_texture(texture: u64) = "SDL_DestroyTexture"
     fn update_yuv(texture: u64, rect: u64, @ptr y: [u8], y_pitch: i32, @ptr u: [u8], u_pitch: i32, @ptr v: [u8], v_pitch: i32) -> bool = "SDL_UpdateYUVTexture"
 
+    priv fn globals() -> u32 = "SDL_GetGlobalProperties"
+    priv fn number(props: u32, @ptr name: [u8], other: i64) -> i64 = "SDL_GetNumberProperty"
+    priv fn pointer(props: u32, @ptr name: [u8], other: u64) -> u64 = "SDL_GetPointerProperty"
+    priv fn load(@ptr name: [u8]) -> u64 = "SDL_LoadObject"
+    priv fn find(library: u64, @ptr name: [u8]) -> u64 = "SDL_LoadFunction"
+    @indirect priv fn ask(f: u64, display: u64) -> i32
+    priv fn pump() = "SDL_PumpEvents"
+    priv fn peep(@ptr mut events: [u8], count: i32, action: i32, first: u32, last: u32) -> i32 = "SDL_PeepEvents"
+    priv fn eventfd(start: u32, flags: i32) -> i32 = "eventfd"
+    priv fn wait(@ptr mut fds: [u8], count: u64, timeout: i32) -> i32 = "poll"
+    priv fn read(fd: i32, @ptr mut to: [u8], size: u64) -> i64 = "read"
+    priv fn write(fd: i32, @ptr from: [u8], size: u64) -> i64 = "write"
     fn wait_event(@ptr mut event: [u8]) -> bool = "SDL_WaitEvent"
     fn poll_event(@ptr mut event: [u8]) -> bool = "SDL_PollEvent"
     fn push_event(@ptr mut event: [u8]) -> bool = "SDL_PushEvent"
@@ -117,6 +129,96 @@ pub fn clipboard_text() -> str needs { Sdl } {
     let s = text_at(at)
     Sdl.free(at)
     s
+}
+
+/// Waits for events. On Wayland, SDL wakes a waiting thread with a round trip through the compositor, which
+/// takes a millisecond when that is busy. This waits on a descriptor of its own beside the display's.
+pub struct Waiter {
+    wake: i32 = -1
+    display: u64 = 0
+    descriptor: i32 = -1
+    /// Functions of the Wayland library. The driver of the card reads events too, on threads of its own:
+    /// without announcing this wait to the library, one could take an event away unseen.
+    prepare: u64 = 0
+    flush: u64 = 0
+    read: u64 = 0
+    cancel: u64 = 0
+    /// The key pressed last, while it is down: SDL repeats that one itself, but only when asked for events.
+    held: Option<u32> = .None
+}
+
+priv const WAKE: str = "veincast.wake"
+
+/// For the main thread, once SDL runs.
+pub fn Waiter.new() -> Waiter needs { Sdl } {
+    let display = Sdl.pointer(Sdl.globals(), text("SDL.video.wayland.wl_display"), 0)
+    let library = if display == 0 { 0 } else { Sdl.load(text("libwayland-client.so.0")) }
+    if library == 0 { return Waiter {} }
+    let get = Sdl.find(library, text("wl_display_get_fd"))
+    let prepare = Sdl.find(library, text("wl_display_prepare_read"))
+    let flush = Sdl.find(library, text("wl_display_flush"))
+    let read = Sdl.find(library, text("wl_display_read_events"))
+    let cancel = Sdl.find(library, text("wl_display_cancel_read"))
+    if get == 0 || prepare == 0 || flush == 0 || read == 0 || cancel == 0 { return Waiter {} }
+    // EFD_CLOEXEC | EFD_NONBLOCK
+    let wake = Sdl.eventfd(0, 0x80800)
+    if wake < 0 { return Waiter {} }
+    let _ = Sdl.set_number(Sdl.globals(), text(WAKE), wake.to_i64())
+    Waiter { wake, display, descriptor: Sdl.ask(get, display), prepare, flush, read, cancel }
+}
+
+/// How long to sleep at most: with a key down, and without. The longer one is for a signal that another
+/// thread got.
+priv const HELD_MS: i32 = 10
+priv const IDLE_MS: i32 = 100
+
+/// False if SDL can wait no more.
+pub fn Waiter.next(mut w: Waiter, mut e: Event) -> bool needs { Sdl } {
+    if w.wake < 0 { return Sdl.wait_event(mut e.bytes) }
+    loop {
+        if e.take() {
+            let key = e.u32_at(24)
+            if e.kind() == KEY_DOWN { w.held = .Some(key) }
+            if e.kind() == KEY_UP && w.held == .Some(key) { w.held = .None }
+            return true
+        }
+        w.sleep()
+    }
+}
+
+/// Not `SDL_PollEvent`: that one says once after its last event that there is none, without a look.
+priv fn Event.take(mut e: Event) -> bool needs { Sdl } {
+    if Sdl.peep(mut e.bytes, 1, 2, 0, 0xffff) > 0 { return true }
+    Sdl.pump()
+    Sdl.peep(mut e.bytes, 1, 2, 0, 0xffff) > 0
+}
+
+priv fn Waiter.sleep(w: Waiter) needs { Sdl } {
+    // It refuses while there are events that SDL has yet to see.
+    if Sdl.ask(w.prepare, w.display) != 0 { return }
+    let _ = Sdl.ask(w.flush, w.display)
+    // Two `pollfd` for POLLIN.
+    let fds = [0u8; 16]
+    for i in 0..4u64 {
+        fds[i] = ((w.descriptor.to_u32() >> (8 * i).to_u32()) & 255).to_u8()
+        fds[8 + i] = ((w.wake.to_u32() >> (8 * i).to_u32()) & 255).to_u8()
+    }
+    fds[4] = 1
+    fds[12] = 1
+    let ready = Sdl.wait(mut fds, 2, if w.held is .Some(_) { HELD_MS } else { IDLE_MS })
+    let _ = Sdl.ask(if ready > 0 && fds[6] != 0 { w.read } else { w.cancel }, w.display)
+    if ready > 0 && fds[14] != 0 {
+        let count = [0u8; 8]
+        let _ = Sdl.read(w.wake, mut count, 8)
+    }
+}
+
+/// Sends the main thread an event without data, from any thread.
+pub fn notify(kind: u32) needs { Sdl } {
+    let e = Event.of_kind(kind)
+    let _ = Sdl.push_event(mut e.bytes)
+    let wake = Sdl.number(Sdl.globals(), text(WAKE), -1).to_i32()
+    if wake >= 0 { let _ = Sdl.write(wake, [1, 0, 0, 0, 0, 0, 0, 0], 8) }
 }
 
 /// An `SDL_Event`, read by the offsets of its members.

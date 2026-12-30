@@ -26,6 +26,9 @@ pub struct Picture {
     pub image: u64
     pub width: u64
     pub height: u64
+    /// The card has it once this timeline semaphore is at this value: see `Gate`.
+    clock: u64
+    tick: u64
 }
 
 /// What depends on the size of the video.
@@ -90,7 +93,7 @@ priv fn expect(result: i32, what: str) fails { transfuse.media.Error } {
 }
 
 pub fn Live.new(device: Device) -> Live needs { Vk } fails { Unavailable } {
-    let recorder = Recorder.new(device, device.decoding, device.queue)?
+    let recorder = Recorder.new(device, device.decoding, device.queue, true)?
     Live {
         device, recorder: move recorder, sps: [.None for _ in 0..32], pps: [.None for _ in 0..256],
         sps_bytes: [[] for _ in 0..32], pps_bytes: [[] for _ in 0..256], active: .None, references: References { slots: [] },
@@ -127,7 +130,8 @@ priv fn Session.take_back(mut s: Session, image: u64, now: u64) {
 }
 
 /// Decodes `unit`, an access unit in Annex B format, and hands its picture to `show` with how to read its
-/// colours. Parameter sets may come with a picture or alone.
+/// colours. Parameter sets may come with a picture or alone. The card is still decoding when `show` gets the
+/// picture, so draw it behind a `Gate`. If that then fails, so does this, and the picture is no good.
 pub fn Live.push(mut d: Live, unit: [u8], show: |Picture, transfuse.media.Signal| -> () from {}) needs { Vk } fails { transfuse.media.Error } {
     let slices: Vec<transfuse.bits.NalSpan> = []
     let first: Option<transfuse.h264.SliceHeader> = .None
@@ -153,8 +157,7 @@ pub fn Live.push(mut d: Live, unit: [u8], show: |Picture, transfuse.media.Signal
         }
     }
     let .Some(h) = first else { return }
-    let (picture, signal) = d.decode(unit, slices, h, intra)?
-    show(picture, signal)
+    d.decode(unit, slices, h, intra, show)?
 }
 
 priv fn Live.store(mut d: Live, escaped: [u8], is_sps: bool) fails { transfuse.media.Error } {
@@ -185,7 +188,7 @@ priv fn check_stream(sps: transfuse.h264.Sps, pps: transfuse.h264.Pps, h: transf
     if h.mmco.any({ op => op is .UnmarkAll }) { refuse("a reset of the references without a key picture")? }
 }
 
-priv fn Live.decode(mut d: Live, unit: [u8], slices: [transfuse.bits.NalSpan], h: transfuse.h264.SliceHeader, intra: bool) -> (Picture, transfuse.media.Signal) needs { Vk } fails { transfuse.media.Error } {
+priv fn Live.decode(mut d: Live, unit: [u8], slices: [transfuse.bits.NalSpan], h: transfuse.h264.SliceHeader, intra: bool, show: |Picture, transfuse.media.Signal| -> () from {}) needs { Vk } fails { transfuse.media.Error } {
     let .Some(pps) = d.pps[h.pps_id.to_u64()] else { fail .Malformed { what: "missing picture parameter set" } }
     let .Some(sps) = d.sps[pps.sps_id.to_u64()] else { fail .Malformed { what: "missing sequence parameter set" } }
     check_stream(sps, pps, h)?
@@ -240,15 +243,16 @@ priv fn Live.decode(mut d: Live, unit: [u8], slices: [transfuse.bits.NalSpan], h
     Vk.record(c.barrier, cmd, at.between)
     Vk.copy(c.copy_image, cmd, s.target, COPY_FROM, s.image, COPY_INTO, 2, at.planes)
     Vk.record(c.barrier, cmd, at.after)
-    expect(d.recorder.run(device), "decoding")?
+    expect(d.recorder.send(device), "decoding")?
     d.sessions[now].fresh = false
+    d.sessions[now].shown[shown].lent = true
+    show(Picture { image: s.image, width: shape.crop.width, height: shape.crop.height, clock: d.recorder.clock, tick: d.recorder.ticks }, sps.signal)
+    expect(d.recorder.wait(device), "decoding")?
     let status = 0i32
     expect(Vk.query_result(c.query_results, device.handle, s.queries, 0, 1, 4, mut status, 4, 0x10), "asking for the result")?
     if status != 1 { fail .Malformed { what: "the card could not decode a picture ($status)" } }
 
     d.references.finish(sps, h, slot, order)
-    d.sessions[now].shown[shown].lent = true
-    (Picture { image: s.image, width: shape.crop.width, height: shape.crop.height }, sps.signal)
 }
 
 /// What to decode, and with which objects.

@@ -122,7 +122,7 @@ priv fn decode(fd: std.os.Fd, mailbox: std.sync.Mutex<Mailbox>, over: std.sync.A
                             next.width = picture.width
                             next.height = picture.height
                             next.signal = signal
-                            drawn = true
+                            next.hand_over(mailbox, arrived)
                         }
                     } else {
                         try live.push(data) { picture, signal =>
@@ -149,18 +149,22 @@ priv fn decode(fd: std.os.Fd, mailbox: std.sync.Mutex<Mailbox>, over: std.sync.A
                     if !recovery.ask(outbox) { fail e }
                     break
                 }
-                if !drawn { continue }
-                next.arrived = arrived
-                next.decoding = std.perf.now_ns() - arrived
-                let waiting = mailbox.with { mut m =>
-                    std.mem.swap(mut m.frame, mut next)
-                    if m.fresh { m.skipped += 1 }
-                    std.mem.replace(mut m.fresh, true)
-                }
-                if !waiting { veincast.notify(veincast.PICTURE) }
+                if drawn { next.hand_over(mailbox, arrived) }
             },
         }
     }
+}
+
+/// Leaves the picture for the main thread, and takes an older one back.
+priv fn Frame.hand_over(mut next: Frame, mailbox: std.sync.Mutex<Mailbox>, arrived: u64) needs { sdl.Sdl } {
+    next.arrived = arrived
+    next.decoding = std.perf.now_ns() - arrived
+    let waiting = mailbox.with { mut m =>
+        std.mem.swap(mut m.frame, mut next)
+        if m.fresh { m.skipped += 1 }
+        std.mem.replace(mut m.fresh, true)
+    }
+    if !waiting { veincast.notify(veincast.PICTURE) }
 }
 
 /// The parameter sets and the picture after them, as one unit.

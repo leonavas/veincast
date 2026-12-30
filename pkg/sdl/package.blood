@@ -2,7 +2,7 @@ Package {
     name: "sdl"
     caps: []
     ffi: .Some { value: Ffi {
-        symbols: ["SDL_*"]
+        symbols: ["SDL_*", "@indirect", "eventfd", "poll", "read", "write"]
         common: Link { libs: ["SDL3"] }
     } }
 }
