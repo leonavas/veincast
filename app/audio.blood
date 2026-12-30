@@ -1,0 +1,51 @@
+/// Plays the sound of the device. The server sends plain PCM, which costs 1.5 Mbit/s and needs no decoder.
+namespace veincast.audio
+
+priv const RAW: u32 = 0x0072_6177
+priv const RATE: i32 = 48000
+/// Bytes of a millisecond of 16-bit stereo.
+priv const MS: i32 = 192
+
+pub fn run(fd: Option<std.os.Fd>, buffer_ms: u32, alone: bool, over: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Stdio, sdl.Sdl } {
+    let .Some(from) = fd else { return }
+    try { play(from, buffer_ms.to_i32() * MS, over)? } catch {
+        std.sys.IoError { .. } => {},
+        veincast.link.BadStream { what } => std.sys.Stdio.eprintln("audio: $what"),
+    }
+    if alone { veincast.notify(veincast.ENDED) }
+}
+
+priv fn play(fd: std.os.Fd, target: i32, over: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Stdio, sdl.Sdl } fails { std.sys.IoError, veincast.link.BadStream } {
+    let .Some(codec) = veincast.link.read_codec(fd)? else { fail veincast.link.BadStream { what: "the device sends no sound (it needs Android 11)" } }
+    if codec != RAW { fail veincast.link.BadStream { what: "unknown codec" } }
+    let stream = sdl.Sdl.open_audio(sdl.DEFAULT_PLAYBACK, [sdl.AUDIO_S16LE, 2, RATE], 0, 0)
+    // Without a sound card the packets still have to be read, or the server would stall.
+    if stream == 0 { std.sys.Stdio.eprintln("audio: ${sdl.error()}") }
+    defer if stream != 0 { sdl.Sdl.destroy_audio(stream) }
+    let _ = stream != 0 && sdl.Sdl.resume_audio(stream)
+    let silence: Vec<u8> = Vec.filled(target.to_u64(), 0u8)
+    let data = std.bytes.Bytes.new()
+    let level = target.to_f32()
+    loop {
+        match veincast.link.read_packet(fd, mut data, over)? {
+            .End => { return },
+            .Session { .. } => {},
+            .Media { config, .. } => {
+                if config || stream == 0 { continue }
+                let queued = sdl.Sdl.queued_audio(stream)
+                if queued > 6 * target {
+                    let _ = sdl.Sdl.clear_audio(stream)
+                    queued = 0
+                }
+                if queued == 0 {
+                    let _ = sdl.Sdl.put_audio(stream, silence, target)
+                    level = target.to_f32()
+                }
+                let _ = sdl.Sdl.put_audio(stream, data, data.len().to_i32())
+                // The clocks of both devices drift apart: play up to 2% faster or slower to stay near the target.
+                level += (queued.to_f32() - level) / 64.0
+                let _ = sdl.Sdl.set_audio_ratio(stream, 1.0 + std.f32.clamp((level / target.to_f32() - 1.0) / 50.0, -0.02, 0.02))
+            },
+        }
+    }
+}

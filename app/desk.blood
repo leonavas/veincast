@@ -1,0 +1,98 @@
+/// What the desktop around the window has to do with it: Hyprland, and signals from its bar.
+namespace veincast.desk
+
+/// A size for the window, for Hyprland to give it.
+@derive(Copy)
+pub struct Ask {
+    pub w: i32
+    pub h: i32
+    /// The size to float at, if it is tiled.
+    pub loose_w: i32
+    pub loose_h: i32
+    /// Only after the user asked or for a new window. Otherwise a tiled window is so on purpose.
+    pub may_float: bool
+    pub center: bool
+}
+
+pub fn on_hyprland() -> bool needs { std.sys.Env } { std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") is .Some(_) }
+
+/// Hyprland ignores the sizes that a window asks for itself, so ask through `hyprctl`. Slow, thus on its own thread.
+pub fn run(asks: std.sync.Channel<Ask>) needs { std.sys.Process, std.tasks.Tasks } {
+    let _: Option<()> = try serve(asks)
+}
+
+priv fn serve(asks: std.sync.Channel<Ask>) needs { std.sys.Process, std.tasks.Tasks } fails { std.sync.ChannelClosed, std.tasks.Cancelled } {
+    loop {
+        let ask = asks.recv()?
+        // A newer one makes the older ones pointless, but not what they were allowed to do.
+        loop {
+            let .Ok(newer) = asks.try_recv() else { break }
+            ask = Ask { may_float: ask.may_float || newer.may_float, center: ask.center || newer.center, ..newer }
+        }
+        shape(ask)?
+    }
+}
+
+priv struct Client { address: str, floating: bool }
+
+priv fn shape(ask: Ask) needs { std.sys.Process, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    let client: Option<Client> = .None
+    // It shows up a moment after we open it, and leaves fullscreen slowly.
+    for _ in 0..20 {
+        client = find()
+        if client.is_some() { break }
+        std.tasks.sleep(std.time.millis(100))?
+    }
+    let .Some(c) = client else { return }
+    let window = "window = \"address:${c.address}\""
+    let (w, h) = (ask.w, ask.h)
+    if !c.floating {
+        if !ask.may_float { return }
+        w = ask.loose_w
+        h = ask.loose_h
+        dispatch("hl.dsp.window.float({ action = \"enable\", $window })")
+        // Floating gives it a size of its own first, which would win over ours.
+        std.tasks.sleep(std.time.millis(200))?
+    }
+    dispatch("hl.dsp.window.resize({ $window, x = $w, y = $h })")
+    if ask.center || !c.floating { dispatch("hl.dsp.window.center({ $window })") }
+}
+
+/// Our window, unless it isn't there yet or is fullscreen.
+priv fn find() -> Option<Client> needs { std.sys.Process } {
+    let me = std.sys.Process.pid().to_u64()
+    let list = std.json.Value.parse(hyprctl(["clients", "-j"])) ?? return .None
+    for i in 0..list.len() {
+        let .Some(c) = list.at_view(i) else { continue }
+        if (c.get_view("pid") ?? continue).as_u64() != Option.Some(me) { continue }
+        if (c.get_view("fullscreen") ?? continue).as_u64() != Option.Some(0) { return .None }
+        let address = (c.get_view("address") ?? continue).as_str() ?? continue
+        return .Some(Client { address, floating: (c.get_view("floating") ?? continue).as_bool() ?? false })
+    }
+    .None
+}
+
+priv fn dispatch(lua: str) needs { std.sys.Process } { let _ = hyprctl(["dispatch", lua.clone()]) }
+
+priv fn hyprctl(args: [str]) -> str needs { std.sys.Process } {
+    let c = std.sys.command("hyprctl")
+    for a in args { std.sys.arg(mut c, a) }
+    try { std.sys.Process.run(c)?.stdout } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => "" }
+}
+
+/// Signals that a bar or a script can send. The standard library reads them from a descriptor, so no
+/// code of ours runs inside a handler. Open it before any thread starts: they inherit the blocked signals.
+pub fn watch_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } { std.sys.Signals.open([.Usr1, .Usr2])? }
+
+/// Wakes the main thread for signals, which it then reads: the service is not for other threads.
+pub fn relay(signals: Option<std.os.BorrowedFd>) needs { std.sys.Poll, sdl.Sdl } {
+    let .Some(fd) = signals else { return }
+    let slot = std.sync.IoSlot.new()
+    defer { let _ = try std.sync.IoSlot.close(move slot) }
+    let .Ok(arrived) = (try slot.io(fd, std.sys.Interest.of(.Readable).with(.Edge))) else { return }
+    loop {
+        let woken: Option<Option<u32>> = try std.sync.wait_any(mut slot, [arrived], .None)
+        if woken is .None { return }
+        veincast.notify(veincast.SIGNALLED)
+    }
+}

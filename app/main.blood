@@ -1,0 +1,325 @@
+namespace veincast
+
+/// Events the other threads wake the main one with, from `SDL_EVENT_USER` up.
+pub const PICTURE: u32 = 0x8000
+pub const ENDED: u32 = 0x8001
+pub const COPIED: u32 = 0x8002
+pub const LOOK: u32 = 0x8003
+pub const SIGNALLED: u32 = 0x8004
+/// The graphics card is open, or there is none.
+pub const CARD: u32 = 0x8005
+
+pub fn notify(kind: u32) needs { sdl.Sdl } {
+    let e = sdl.Event.of_kind(kind)
+    let _ = sdl.Sdl.push_event(mut e.bytes)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, sdl.Sdl, std.tasks.Tasks = std.tasks.PoolTasks, std.Unsafe } { provide { gpu.Vk } {
+        cli.run<Options> { o =>
+            try { start(o)?; 0 } catch {
+                veincast.adb.Trouble { what } | veincast.screen.NoWindow { what } => { std.sys.Stdio.eprintln("veincast: $what"); 1 },
+            }
+        }
+    } }
+}
+
+priv fn start(o: Options) needs { std.sys.Host, sdl.Sdl, std.tasks.Tasks, gpu.Vk } fails { veincast.adb.Trouble, veincast.screen.NoWindow } {
+    let signals = try veincast.desk.watch_signals()
+    defer if move signals is .Ok(w) { let _ = try std.sys.SignalWatcher.close(move w) }
+    if o.no_video && o.no_audio { fail veincast.adb.Trouble { what: "nothing to show or play" } }
+    if o.audio_buffer < 5 || o.audio_buffer > 1000 { fail veincast.adb.Trouble { what: "--audio-buffer goes from 5 to 1000" } }
+    // The environment is only for this thread.
+    let adb = veincast.adb.locate()
+    let kit = veincast.server.Kit.find()?
+    let _ = sdl.Sdl.set_metadata(sdl.text("Veincast"), sdl.text("0.1.0"), sdl.text("veincast"))
+    // A click that focuses the window also counts as a touch, and closing it is up to us.
+    let _ = sdl.Sdl.set_hint(sdl.text("SDL_MOUSE_FOCUS_CLICKTHROUGH"), sdl.text("1"))
+    defer sdl.Sdl.quit()
+
+    let about = std.sync.Mutex.new(About {})
+    defer { let _ = std.sync.Mutex.into_inner(move about) }
+    let card = std.sync.Mutex.new(if o.software_decoder || o.no_video { veincast.video.Card.Missing } else { veincast.video.Card.Opening })
+    defer { let _ = std.sync.Mutex.into_inner(move card) }
+    let mailbox = std.sync.Mutex.new(veincast.video.Mailbox.new())
+    defer { let _ = std.sync.Mutex.into_inner(move mailbox) }
+    let copied: std.sync.Mutex<Option<str>> = std.sync.Mutex.new(.None)
+    defer { let _ = std.sync.Mutex.into_inner(move copied) }
+    let outbox: std.sync.Channel<std.bytes.Bytes> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move outbox)
+    let looks: std.sync.Channel<()> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move looks)
+    let asks: std.sync.Channel<veincast.desk.Ask> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move asks)
+    // Closed once SDL takes events, and the other when the window is gone. That one has the video's news too.
+    let awake: std.sync.Channel<()> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move awake)
+    let leaving: std.sync.Channel<veincast.video.News> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move leaving)
+    let over = std.sync.Atomic.new(false)
+    let signalled = if signals is .Ok(w) { std.sys.Signals.poll_fd(w) } else { Option<std.os.BorrowedFd>.None }
+    // adb takes about a second to start the server: the card, the window and SDL get ready meanwhile.
+    scope {
+        let session = fork { serve(o, adb, kit, about, card, mailbox, copied, outbox, awake, leaving, over) }
+        let opener = fork { if !o.software_decoder && !o.no_video {
+            veincast.video.open_card(card)
+            await_sdl(awake)
+            notify(CARD)
+        } }
+        let looker = fork { veincast.bars.pace(looks) }
+        let shaper = fork { veincast.desk.run(asks) }
+        let relay = fork {
+            await_sdl(awake)
+            veincast.desk.relay(signalled)
+        }
+        defer {
+            let opened = about.with { mut a => a.opened }
+            over.store(true, .Relaxed)
+            std.sync.Channel.close(awake)
+            std.sync.Channel.close(outbox)
+            std.sync.Channel.close(leaving)
+            // An open session leaves by itself, after it has restored the device.
+            if opened { let _ = std.tasks.Task.join_ok(move session) } else { std.tasks.Task.cancel(move session) }
+            std.tasks.Task.cancel(move opener)
+            std.tasks.Task.cancel(move looker)
+            std.tasks.Task.cancel(move shaper)
+            std.tasks.Task.cancel(move relay)
+        }
+        if !sdl.Sdl.init(sdl.INIT_VIDEO | sdl.INIT_AUDIO) { fail veincast.screen.NoWindow { what: sdl.error() } }
+        std.sync.Channel.close(awake)
+        watch(o, about, card, mailbox, copied, outbox, looks, asks, signals)?
+    }
+    let trouble = about.with { mut a => std.mem.take(mut a.trouble) }
+    if trouble is .Some(what) { fail veincast.adb.Trouble { what } }
+}
+
+/// What is known of the device.
+priv struct About { model: str = "", opened: bool = false, trouble: Option<str> = .None }
+
+/// Until then SDL loses events.
+priv fn await_sdl(awake: std.sync.Channel<()>) { let _ = try awake.recv() }
+
+/// The device's side of things: starts the server and runs its streams until the window is gone.
+priv fn serve(o: Options, adb: str, kit: veincast.server.Kit, about: std.sync.Mutex<About>, card: std.sync.Mutex<veincast.video.Card>, mailbox: std.sync.Mutex<veincast.video.Mailbox>, copied: std.sync.Mutex<Option<str>>, outbox: std.sync.Channel<std.bytes.Bytes>, awake: std.sync.Channel<()>, leaving: std.sync.Channel<veincast.video.News>, over: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, sdl.Sdl, gpu.Vk } {
+    try { stream(o, adb, kit, about, card, mailbox, copied, outbox, awake, leaving, over)? } catch {
+        veincast.adb.Trouble { what } => {
+            // The window is gone, and that is what interrupted it.
+            if over.load(.Relaxed) { return }
+            about.with { mut a => a.trouble = .Some(what.clone()) }
+            await_sdl(awake)
+            notify(ENDED)
+        },
+    }
+}
+
+priv fn stream(o: Options, adb: str, kit: veincast.server.Kit, about: std.sync.Mutex<About>, card: std.sync.Mutex<veincast.video.Card>, mailbox: std.sync.Mutex<veincast.video.Mailbox>, copied: std.sync.Mutex<Option<str>>, outbox: std.sync.Channel<std.bytes.Bytes>, awake: std.sync.Channel<()>, leaving: std.sync.Channel<veincast.video.News>, over: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, sdl.Sdl, gpu.Vk } fails { veincast.adb.Trouble } {
+    let device = veincast.adb.Device.find_with(adb.clone(), o.serial, o.tcpip)?
+    let attempt = veincast.server.Attempt.new(device, o, kit)?
+    while !play(o, mut attempt, about, card, mailbox, copied, outbox, awake, leaving, over)? { open_with(o, outbox) }
+}
+
+/// One start of the server, until the window is gone. False if the encoder refused and it is worth another try.
+priv fn play(o: Options, mut attempt: veincast.server.Attempt, about: std.sync.Mutex<About>, card: std.sync.Mutex<veincast.video.Card>, mailbox: std.sync.Mutex<veincast.video.Mailbox>, copied: std.sync.Mutex<Option<str>>, outbox: std.sync.Channel<std.bytes.Bytes>, awake: std.sync.Channel<()>, leaving: std.sync.Channel<veincast.video.News>, over: std.sync.Atomic<bool>) -> bool needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, sdl.Sdl, gpu.Vk } fails { veincast.adb.Trouble } {
+    // Threads can share the sockets, but not the session they come in.
+    let (video_end, audio_end, control_end, process, model) = veincast.server.Session.into_parts(attempt.connect()?)
+    defer veincast.server.close(move video_end, move audio_end, move control_end, move process)
+    if about.with({ mut a => a.model.is_empty() }) { std.sys.Stdio.eprintln("veincast: connected to $model (${attempt.device.serial})") }
+    about.with { mut a =>
+        a.model = model.clone()
+        a.opened = true
+    }
+    await_sdl(awake)
+    let refused = false
+    scope {
+        let video = fork { veincast.video.run(video_end, mailbox, over, outbox, card, leaving) }
+        let audio = fork { veincast.audio.run(audio_end, o.audio_buffer.to_u32(), o.no_video, over) }
+        let receiver = fork { veincast.link.receive(control_end, copied) }
+        let sender = fork { veincast.link.send_all(control_end, outbox) }
+        while (try leaving.recv()) is .Ok(news) {
+            if news is .Refused { refused = true; break }
+            attempt.settle()
+        }
+        std.tasks.Task.cancel(move video)
+        std.tasks.Task.cancel(move audio)
+        std.tasks.Task.cancel(move receiver)
+        std.tasks.Task.cancel(move sender)
+    }
+    if refused {
+        about.with { mut a => a.opened = false }
+        attempt.retreat(mut process)?
+    }
+    !refused
+}
+
+/// What the user wants the device to do first.
+priv fn open_with(o: Options, outbox: std.sync.Channel<std.bytes.Bytes>) {
+    if o.no_control { return }
+    if o.start_app is .Some(name) { let _ = outbox.try_send(veincast.control.Message.StartApp { name: name.clone() }.encode()) }
+    if o.turn_screen_off { let _ = outbox.try_send(veincast.control.Message.DisplayPower { on: false }.encode()) }
+}
+
+/// The main thread: SDL wants its window and events there.
+priv fn watch(o: Options, about: std.sync.Mutex<About>, card: std.sync.Mutex<veincast.video.Card>, mailbox: std.sync.Mutex<veincast.video.Mailbox>, copied: std.sync.Mutex<Option<str>>, outbox: std.sync.Channel<std.bytes.Bytes>, looks: std.sync.Channel<()>, asks: std.sync.Channel<veincast.desk.Ask>, signals: Result<std.sys.SignalWatcher, std.sys.IoError>) needs { sdl.Sdl, gpu.Vk, std.sys.Stdio, std.sys.Env, std.sys.Signals } fails { veincast.screen.NoWindow } {
+    open_with(o, outbox)
+    let context = veincast.input.Context { control: !o.no_control, share_clipboard: !o.no_clipboard_autosync }
+    let input = veincast.input.Input {}
+    let frame = veincast.video.Frame.new()
+    let bars = veincast.bars.Bars { keep: o.keep_bars }
+    let hyprland = veincast.desk.on_hyprland()
+    let pace = Pace {}
+    let title = ""
+    let marked = false
+    let screen: Option<veincast.screen.Screen> = .None
+    let hidden: Option<veincast.screen.Screen> = .None
+    defer if hidden is .Some(s) { s.close() }
+    defer if screen is .Some(s) { s.close() }
+    let e = sdl.Event.new()
+    let readers: Vec<gpu.Reader> = []
+    defer for r in move readers { gpu.Reader.close(move r) }
+    if o.software_decoder && !o.no_video { hidden = .Some(prepare(o, card, hyprland, mut readers)?) }
+    loop {
+        if !sdl.Sdl.wait_event(mut e.bytes) { return }
+        let redraw = false
+        let shown = false
+        let look = false
+        loop {
+            match e.kind() {
+                sdl.QUIT => { return },
+                ENDED => {
+                    if about.with({ mut a => a.trouble.is_none() }) { std.sys.Stdio.eprintln("veincast: the device ended the session") }
+                    return
+                },
+                CARD => if screen is .None && hidden is .None { hidden = .Some(prepare(o, card, hyprland, mut readers)?) },
+                COPIED => if copied.with({ mut c => std.mem.take(mut c) }) is .Some(text) {
+                    if text != sdl.clipboard_text() { let _ = sdl.Sdl.set_clipboard(sdl.text(text)) }
+                },
+                PICTURE => {
+                    pace.skipped += mailbox.with { mut m =>
+                        std.mem.swap(mut m.frame, mut frame)
+                        m.fresh = false
+                        std.mem.take(mut m.skipped)
+                    }
+                    shown = true
+                },
+                LOOK => { look = true },
+                SIGNALLED => if signals is .Ok(watcher) {
+                    while (std.sys.Signals.try_recv(watcher) ?? .None) is .Some(sent) {
+                        if sent == std.sys.Signal.Usr2 { input.toggle_lock(context, outbox); redraw = true; continue }
+                        if screen is .Some(was) {
+                            let s = was
+                            s.fit()
+                            screen = .Some(s)
+                        }
+                    }
+                },
+                sdl.WINDOW_EXPOSED | sdl.WINDOW_RESIZED | sdl.WINDOW_PIXELS_RESIZED => { redraw = true },
+                _ => if screen is .Some(was) {
+                    let s = was
+                    let next = input.handle(e, mut s, context, outbox)
+                    screen = .Some(s)
+                    match next {
+                        .Quit => { return },
+                        .Redraw => { redraw = true },
+                        .ToggleBars => {
+                            bars.toggle(frame.shape())
+                            fetch_luma(mut readers, mut frame, bars.on(frame.shape()))
+                            s.show(bars.start(frame.luma(), frame.shape()))
+                            screen = .Some(s)
+                            redraw = true
+                        },
+                        .Nothing => {},
+                    }
+                },
+            }
+            if !sdl.Sdl.poll_event(mut e.bytes) { break }
+        }
+        if shown && !input.paused {
+            let same = screen is .Some(was) && was.width == frame.width && was.height == frame.height
+            fetch_luma(mut readers, mut frame, !same && bars.on(frame.shape()))
+            let part = if screen is .Some(was) && same { was.part } else { bars.start(frame.luma(), frame.shape()) }
+            let s = screen ?? hidden ?? prepare(o, card, hyprland, mut readers)?
+            if screen is .None {
+                hidden = .None
+                title = o.window_title ?? about.with { mut a => a.model.clone() }
+                s.appear(title, part, o.always_on_top)
+                // Closes with the rest even if the picture fails.
+                screen = .Some(s)
+            }
+            if frame.card is .Some(p) && !s.on_card() && !readers.is_empty() {
+                frame.pixels.clear()
+                let _ = readers[0].write_raw(p, mut frame.pixels)
+            }
+            s.update(frame)?
+            if !same { s.show(part) }
+            screen = .Some(s)
+            redraw = true
+        }
+        if input.locked != marked && screen is .Some(s) {
+            marked = input.locked
+            s.entitle(if marked { "$title (locked)" } else { title.clone() })
+        }
+        if redraw && screen is .Some(was) {
+            let s = was
+            s.draw(input.locked)
+            screen = .Some(s)
+        }
+        // From here on the picture is with the compositor, and nothing waits for us.
+        if shown && o.print_fps && pace.add(frame) is .Some(line) { std.sys.Stdio.eprintln(line) }
+        let again = shown && !input.paused && bars.on(frame.shape())
+        if look { bars.waiting = false }
+        if look && !input.paused && screen is .Some(was) && was.width == frame.width && was.height == frame.height {
+            let s = was
+            fetch_luma(mut readers, mut frame, bars.on(frame.shape()))
+            let (part, unsure) = bars.look(frame.luma(), frame.shape(), s.part)
+            if part != s.part {
+                s.show(part)
+                s.draw(input.locked)
+                screen = .Some(s)
+            }
+            again = again || unsure
+        }
+        if again && !bars.waiting { bars.waiting = looks.try_send(()).is_ok() }
+        if screen is .Some(was) && was.ask is .Some(ask) {
+            let s = was
+            let _ = asks.try_send(ask)
+            s.ask = .None
+            screen = .Some(s)
+        }
+    }
+}
+
+/// The window for the pictures to come, hidden. If it can't draw on the card, the card doesn't decode either.
+priv fn prepare(o: Options, slot: std.sync.Mutex<veincast.video.Card>, hyprland: bool, mut readers: Vec<gpu.Reader>) -> veincast.screen.Screen needs { sdl.Sdl, gpu.Vk } fails { veincast.screen.NoWindow } {
+    let card = slot.with { mut c => c }
+    let device: Option<gpu.Device> = if card is .Open { device } { .Some(device) } else { .None }
+    if device is .Some(d) { try { readers.push(gpu.Reader.new(d)?) } catch { gpu.Unavailable { .. } => {} } }
+    let s = veincast.screen.Screen.open(o.fullscreen, hyprland, device)?
+    if device.is_some() && !s.on_card() { slot.with { mut c => c = .Missing } }
+    s
+}
+
+/// Brings the luma of a picture on the graphics card here if `wanted`.
+priv fn fetch_luma(mut readers: Vec<gpu.Reader>, mut f: veincast.video.Frame, wanted: bool) needs { gpu.Vk } {
+    let .Some(p) = f.card else { return }
+    if !wanted || readers.is_empty() || !readers[0].luma(p, mut f.pixels) { f.pixels.clear() }
+}
+
+/// Counts pictures for `--print-fps`.
+priv struct Pace { since: u64 = 0, shown: u64 = 0, skipped: u64 = 0, decoding: u64 = 0, delay: u64 = 0, worst: u64 = 0 }
+
+/// The numbers of the last second, once it is over. The delay goes from the last byte of a picture's
+/// packet to its picture being handed to the compositor.
+priv fn Pace.add(mut p: Pace, f: veincast.video.Frame) -> Option<str> {
+    let now = std.perf.now_ns()
+    if p.since == 0 { p.since = now }
+    let delay = now - f.arrived
+    p.shown += 1
+    p.decoding += f.decoding
+    p.delay += delay
+    p.worst = std.num.max(p.worst, delay)
+    if now - p.since < 1_000_000_000 { return .None }
+    let line = "${p.shown} fps, ${p.skipped} skipped, decoding ${p.decoding / p.shown / 1000} us, delay ${p.delay / p.shown / 1000} us, worst ${p.worst / 1000} us"
+    let next = Pace { since: now }
+    p = next
+    .Some(line)
+}

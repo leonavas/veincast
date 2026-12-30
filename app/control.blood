@@ -1,0 +1,113 @@
+/// Messages to the device, as `ControlMessageReader` of the scrcpy v5.2 server reads them.
+namespace veincast.control
+
+pub const ACTION_DOWN: u8 = 0
+pub const ACTION_UP: u8 = 1
+pub const ACTION_MOVE: u8 = 2
+pub const ACTION_CANCEL: u8 = 3
+pub const ACTION_HOVER: u8 = 7
+
+pub const POINTER_MOUSE: u64 = 0xffff_ffff_ffff_ffff
+pub const POINTER_FINGER: u64 = 0xffff_ffff_ffff_fffe
+pub const POINTER_VIRTUAL: u64 = 0xffff_ffff_ffff_fffd
+
+priv const MOST_TEXT: u64 = 300
+priv const MOST_CLIPBOARD: u64 = (1 << 18) - 14
+
+/// A place in a video frame of `w` by `h`.
+@derive(Copy, Eq, Show)
+pub struct Spot { pub x: i32, pub y: i32, pub w: u32, pub h: u32 }
+
+pub enum Copying { None, Copy, Cut }
+
+pub enum Message {
+    Key { action: u8, code: u32, repeat: u32, meta: u32 },
+    Text { text: str },
+    Touch { action: u8, pointer: u64, at: Spot, pressure: f32, button: u32, buttons: u32 },
+    Scroll { at: Spot, x: f32, y: f32, buttons: u32 },
+    BackOrScreenOn { action: u8 },
+    ExpandNotifications,
+    ExpandSettings,
+    CollapsePanels,
+    GetClipboard { copying: Copying },
+    SetClipboard { text: str, paste: bool },
+    DisplayPower { on: bool },
+    Rotate,
+    StartApp { name: str },
+    ResetVideo,
+}
+
+pub fn Message.encode(m: Message) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    match m {
+        .Key { action, code, repeat, meta } => {
+            b.push_byte(0)
+            b.push_byte(action)
+            b.push_u32_be(code)
+            b.push_u32_be(repeat)
+            b.push_u32_be(meta)
+        },
+        .Text { text } => {
+            b.push_byte(1)
+            push_text(mut b, text, MOST_TEXT)
+        },
+        .Touch { action, pointer, at, pressure, button, buttons } => {
+            b.push_byte(2)
+            b.push_byte(action)
+            b.push_u64_be(pointer)
+            push_spot(mut b, at)
+            b.push_u16_be(std.f32.clamp(pressure * 65536.0, 0.0, 65535.0).to_u16())
+            b.push_u32_be(button)
+            b.push_u32_be(buttons)
+        },
+        .Scroll { at, x, y, buttons } => {
+            b.push_byte(3)
+            push_spot(mut b, at)
+            b.push_u16_be(scroll_steps(x))
+            b.push_u16_be(scroll_steps(y))
+            b.push_u32_be(buttons)
+        },
+        .BackOrScreenOn { action } => { b.push_byte(4); b.push_byte(action) },
+        .ExpandNotifications => b.push_byte(5),
+        .ExpandSettings => b.push_byte(6),
+        .CollapsePanels => b.push_byte(7),
+        .GetClipboard { copying } => { b.push_byte(8); b.push_byte(match copying { .None => 0, .Copy => 1, .Cut => 2 }) },
+        .SetClipboard { text, paste } => {
+            b.push_byte(9)
+            b.push_u64_be(0)
+            b.push_byte(if paste { 1 } else { 0 })
+            push_text(mut b, text, MOST_CLIPBOARD)
+        },
+        .DisplayPower { on } => { b.push_byte(10); b.push_byte(if on { 1 } else { 0 }) },
+        .Rotate => b.push_byte(11),
+        .StartApp { name } => {
+            let n = name.floor_char_boundary(std.num.min(name.len(), 255))
+            b.push_byte(16)
+            b.push_byte(n.to_u8())
+            b.push_str(name[..n])
+        },
+        .ResetVideo => b.push_byte(17),
+    }
+    b
+}
+
+/// Whether `next` is a later move of the same pointer as `b`, with the same buttons.
+pub fn replaces(next: [u8], b: [u8]) -> bool {
+    b.len() == 32 && next.len() == 32 && b[0] == 2 && (b[1] == ACTION_MOVE || b[1] == ACTION_HOVER) && next[..10] == b[..10] && next[22..] == b[22..]
+}
+
+priv fn push_text(mut b: std.bytes.Bytes, text: str, most: u64) {
+    let n = text.floor_char_boundary(std.num.min(text.len(), most))
+    b.push_u32_be(n.to_u32())
+    b.push_str(text[..n])
+}
+
+priv fn push_spot(mut b: std.bytes.Bytes, s: Spot) {
+    b.push_u32_be(s.x.to_u32())
+    b.push_u32_be(s.y.to_u32())
+    b.push_u16_be(s.w.to_u16())
+    b.push_u16_be(s.h.to_u16())
+}
+
+/// Wheel steps, of which the server takes 16 at most, as signed 16-bit fixed point.
+priv fn scroll_steps(v: f32) -> u16 { std.f32.clamp(v / 16.0 * 32768.0, -32768.0, 32767.0).to_i32().to_u16() }

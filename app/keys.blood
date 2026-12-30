@@ -1,0 +1,63 @@
+/// SDL keys and what they are on Android.
+namespace veincast.keys
+
+pub const HOME: u32 = 3
+pub const BACK: u32 = 4
+pub const VOLUME_UP: u32 = 24
+pub const VOLUME_DOWN: u32 = 25
+pub const POWER: u32 = 26
+pub const MENU: u32 = 82
+pub const APP_SWITCH: u32 = 187
+
+pub const SHIFT: u32 = 0x3
+pub const CTRL: u32 = 0xc0
+pub const ALT: u32 = 0x300
+pub const GUI: u32 = 0xc00
+priv const LEFT_ALT: u32 = 0x100
+priv const NUM: u32 = 0x1000
+
+pub const K_F11: u32 = 0x4000_0044
+pub const K_RIGHT: u32 = 0x4000_004f
+pub const K_LEFT: u32 = 0x4000_0050
+pub const K_DOWN: u32 = 0x4000_0051
+pub const K_UP: u32 = 0x4000_0052
+pub const K_BACKSPACE: u32 = 8
+
+/// Left Alt and Super start shortcuts, as in scrcpy.
+pub const SHORTCUT: u32 = LEFT_ALT | GUI
+pub fn is_shortcut_key(key: u32) -> bool { key == 0x4000_00e2 || key == 0x4000_00e3 || key == 0x4000_00e7 }
+
+/// The Android key for an SDL key, if it goes as a key and not as text.
+pub fn android_code(key: u32, mods: u32) -> Option<u32> {
+    if mods & (NUM | SHIFT) == 0 && numpad_code(key) is .Some(c) { return .Some(c) }
+    if key >= 97 && key <= 122 { return .Some(key - 97 + 29) }
+    let code: u32 = match key {
+        0x0d => 66, 0x4000_0058 => 160, 0x1b => 111, 0x08 => 67, 0x09 => 61, 0x20 => 62, 0x7f => 112,
+        0x4000_004a => 122, 0x4000_004b => 92, 0x4000_004d => 123, 0x4000_004e => 93,
+        0x4000_004f => 22, 0x4000_0050 => 21, 0x4000_0051 => 20, 0x4000_0052 => 19,
+        0x4000_00e0 => 113, 0x4000_00e1 => 59, 0x4000_00e2 => 57, 0x4000_00e3 => 117,
+        0x4000_00e4 => 114, 0x4000_00e5 => 60, 0x4000_00e6 => 58, 0x4000_00e7 => 118,
+        _ => { return .None },
+    }
+    .Some(code)
+}
+
+/// What the keypad does without Num Lock.
+priv fn numpad_code(key: u32) -> Option<u32> {
+    let code: u32 = match key {
+        0x4000_0059 => 123, 0x4000_005a => 20, 0x4000_005b => 93, 0x4000_005c => 21, 0x4000_005e => 22,
+        0x4000_005f => 122, 0x4000_0060 => 19, 0x4000_0061 => 92, 0x4000_0062 => 124, 0x4000_0063 => 112,
+        _ => { return .None },
+    }
+    .Some(code)
+}
+
+/// `AMETA_*` for SDL's modifiers.
+pub fn meta(mods: u32) -> u32 {
+    let m = 0u32
+    for (sdl_bit, android) in [
+        (0x1u32, 0x41u32), (0x2, 0x81), (0x40, 0x3000), (0x80, 0x5000), (0x100, 0x12), (0x200, 0x22),
+        (0x400, 0x3_0000), (0x800, 0x5_0000), (0x1000, 0x20_0000), (0x2000, 0x10_0000),
+    ] { if mods & sdl_bit != 0 { m |= android } }
+    m
+}

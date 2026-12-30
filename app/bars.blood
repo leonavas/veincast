@@ -1,0 +1,124 @@
+/// Finds the black bars that apps leave around their picture, from its luma alone: it knows nothing
+/// of how the picture was decoded or how it gets to the screen.
+namespace veincast.bars
+
+/// The part of a video with something in it.
+@derive(Copy, Eq)
+pub struct Region { pub x: u64, pub y: u64, pub w: u64, pub h: u64 }
+
+pub fn Region.whole(w: u64, h: u64) -> Region { Region { x: 0, y: 0, w, h } }
+
+priv fn Region.union(a: Region, b: Region) -> Region {
+    let (x, y) = (std.num.min(a.x, b.x), std.num.min(a.y, b.y))
+    Region { x, y, w: std.num.max(a.x + a.w, b.x + b.w) - x, h: std.num.max(a.y + a.h, b.y + b.h) - y }
+}
+
+/// The luma of a picture, its rows one after the other.
+@derive(Copy)
+pub struct Shape { pub w: u64, pub h: u64, pub full_range: bool }
+
+/// Between looks at the picture.
+pub const PAUSE_MS: i64 = 500
+/// A dark scene looks like bars, so a smaller region has to hold for this many looks.
+priv const LOOKS: u32 = 3
+
+pub struct Bars {
+    /// Never crop on our own.
+    pub keep: bool = false
+    /// What the user switched to, until it is again what we would do.
+    chosen: Option<bool> = .None
+    /// All that was seen since the picture last filled its region, over `looks`.
+    seen: Region = Region { x: 0, y: 0, w: 0, h: 0 }
+    looks: u32 = 0
+    /// A look is on its way.
+    pub waiting: bool = false
+}
+
+/// Pictures that lie down are mostly videos, whose bars nobody wants to see.
+priv fn Bars.usual(b: Bars, s: Shape) -> bool { !b.keep && s.w > s.h }
+pub fn Bars.on(b: Bars, s: Shape) -> bool { b.chosen ?? b.usual(s) }
+
+pub fn Bars.toggle(mut b: Bars, s: Shape) {
+    let next = !b.on(s)
+    b.chosen = if next == b.usual(s) { .None } else { .Some(next) }
+}
+
+/// The region of the first picture of a new size.
+pub fn Bars.start(mut b: Bars, luma: [u8], s: Shape) -> Region {
+    b.looks = 0
+    let whole = Region.whole(s.w, s.h)
+    if b.on(s) { content(luma, s) ?? whole } else { whole }
+}
+
+/// Looks again while `now` is on show. The flag asks for another look even if no picture comes.
+pub fn Bars.look(mut b: Bars, luma: [u8], s: Shape, now: Region) -> (Region, bool) {
+    if !b.on(s) { return (now, false) }
+    let .Some(found) = content(luma, s) else { return (now, false) }
+    let both = now.union(found)
+    if both != now {
+        b.looks = 0
+        return (both, false)
+    }
+    b.seen = if b.looks == 0 { found } else { b.seen.union(found) }
+    b.looks += 1
+    if b.seen == now {
+        b.looks = 0
+        return (now, false)
+    }
+    if b.looks < LOOKS { return (now, true) }
+    b.looks = 0
+    (b.seen, false)
+}
+
+priv const STEP: u64 = 8
+priv const SPARSE: u64 = 16
+
+/// The box around all that is not black, on a grid of 8 pixels and never outside the picture. `None` if
+/// there is too little to tell. Reads a few thousand bytes: only the bars and the first picture after them.
+pub fn content(luma: [u8], s: Shape) -> Option<Region> {
+    let (w, h) = (s.w, s.h)
+    if w == 0 || h == 0 || luma.len() < w * h { return .None }
+    let black: u8 = if s.full_range { 9 } else { 24 }
+    let top = 0u64
+    while top < h && dark_row(luma[top * w..(top + 1) * w], black) { top += STEP }
+    if top >= h { return .None }
+    let bottom = h
+    while bottom > top && dark_row(luma[(bottom - 1) * w..bottom * w], black) { bottom = (bottom - 1) / STEP * STEP }
+    let left = w
+    let right = 0u64
+    let y = top
+    while y < bottom {
+        let row = luma[y * w..(y + 1) * w]
+        let x = 0u64
+        while x < left && row[x] <= black { x += STEP }
+        left = std.num.min(left, x)
+        let r = w
+        while r > right && row[r - 1] <= black { r = (r - 1) / STEP * STEP }
+        right = std.num.max(right, r)
+        y += SPARSE
+    }
+    if right < left + w / 4 || bottom < top + h / 4 { return .None }
+    .Some(Region { x: left, y: top, w: right - left, h: bottom - top })
+}
+
+priv fn dark_row(row: [u8], black: u8) -> bool {
+    let x = SPARSE / 2
+    while x < row.len() {
+        if row[x] > black { return false }
+        x += SPARSE
+    }
+    true
+}
+
+/// Wakes the main thread for a look, a pause after each request.
+pub fn pace(asks: std.sync.Channel<()>) needs { std.tasks.Tasks, sdl.Sdl } {
+    let _: Option<()> = try wait_and_wake(asks)
+}
+
+priv fn wait_and_wake(asks: std.sync.Channel<()>) needs { std.tasks.Tasks, sdl.Sdl } fails { std.sync.ChannelClosed, std.tasks.Cancelled } {
+    loop {
+        asks.recv()?
+        std.tasks.sleep(std.time.millis(PAUSE_MS))?
+        veincast.notify(veincast.LOOK)
+    }
+}

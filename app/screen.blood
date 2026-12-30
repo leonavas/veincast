@@ -1,0 +1,307 @@
+/// The window and the picture in it.
+namespace veincast.screen
+
+@derive(Copy)
+pub struct Screen {
+    pub window: u64
+    pub renderer: u64
+    pub texture: u64
+    /// The textures of the graphics card's pictures: image, then texture. 0 for none.
+    known: [[u64; 2]; 8] = [[0; 2]; 8]
+    /// Of a renderer on the card that decodes, else 0.
+    instance: u64 = 0
+    surface: u64 = 0
+    /// The size of the video, before `turns`.
+    pub width: u64
+    pub height: u64
+    /// The part of the video that the window is for.
+    pub part: veincast.bars.Region
+    signal: transfuse.media.Signal
+    /// Quarter turns to the right that only this window makes.
+    pub turns: u32
+    pub fullscreen: bool
+    /// Hyprland decides on the size, and `ask` is what we want from it.
+    hyprland: bool
+    pub ask: Option<veincast.desk.Ask> = .None
+    /// The window has yet to get its first size, or a new one after fullscreen.
+    unplaced: bool = true
+    outdated: bool = false
+    /// Drawn around the picture while the input is locked. 0 until then.
+    red: u64 = 0
+}
+
+@derive(Copy)
+priv struct Box { x: f32, y: f32, w: f32, h: f32 }
+
+pub struct NoWindow { pub what: str }
+
+/// Opens a window that stays hidden until `appear`: this takes a while, and the first picture should not wait.
+pub fn Screen.open(fullscreen: bool, hyprland: bool, card: Option<gpu.Device>) -> Screen needs { sdl.Sdl } fails { NoWindow } {
+    // Most phones have about this shape. A wrong guess costs a new swapchain.
+    let (w, h) = window_size(1080, 2400)
+    let flags = sdl.WINDOW_HIDDEN | sdl.WINDOW_RESIZABLE | sdl.WINDOW_HIGH_PIXEL_DENSITY | (if fullscreen { sdl.WINDOW_FULLSCREEN } else { 0 })
+    let title = sdl.text("Veincast")
+    let (window, renderer, instance, surface) = (0u64, 0u64, 0u64, 0u64)
+    if card is .Some(d) {
+        window = sdl.Sdl.create_window(title, w, h, flags | sdl.WINDOW_VULKAN)
+        if window != 0 && sdl.Sdl.create_surface(window, d.instance, 0, mut surface) {
+            instance = d.instance
+            renderer = card_renderer(window, surface, d)
+        }
+        if renderer == 0 {
+            if surface != 0 { sdl.Sdl.destroy_surface(instance, surface, 0) }
+            if window != 0 { sdl.Sdl.destroy_window(window) }
+            window = 0
+            instance = 0
+            surface = 0
+        }
+    }
+    if window == 0 {
+        window = sdl.Sdl.create_window(title, w, h, flags)
+        if window == 0 { fail NoWindow { what: sdl.error() } }
+        renderer = sdl.Sdl.create_renderer(window, 0)
+    }
+    if renderer == 0 {
+        let what = sdl.error()
+        sdl.Sdl.destroy_window(window)
+        fail NoWindow { what }
+    }
+    Screen { window, renderer, instance, surface, texture: 0, width: 0, height: 0, part: veincast.bars.Region.whole(0, 0), signal: transfuse.media.Signal {}, turns: 0, fullscreen, hyprland }
+}
+
+/// Shows the window for a picture of which it will show `part`.
+pub fn Screen.appear(mut s: Screen, title: str, part: veincast.bars.Region, on_top: bool) needs { sdl.Sdl } {
+    s.part = part
+    let (w, h) = window_size(part.w, part.h)
+    let _ = sdl.Sdl.set_window_size(s.window, w, h)
+    s.entitle(title)
+    if on_top { let _ = sdl.Sdl.set_on_top(s.window, true) }
+    let _ = sdl.Sdl.show_window(s.window)
+    let _ = sdl.Sdl.start_text_input(s.window)
+}
+
+pub fn Screen.entitle(s: Screen, title: str) needs { sdl.Sdl } { let _ = sdl.Sdl.set_title(s.window, sdl.text(title)) }
+
+/// SDL's Vulkan renderer on the device that decodes, so that it draws decoded pictures where they are.
+priv fn card_renderer(window: u64, surface: u64, d: gpu.Device) -> u64 needs { sdl.Sdl } {
+    let p = sdl.Sdl.create_properties()
+    let _ = sdl.Sdl.set_text(p, sdl.text("SDL.renderer.create.name"), sdl.text("vulkan"))
+    for (name, value) in [
+        ("SDL.renderer.create.window", window), ("SDL.renderer.create.vulkan.instance", d.instance),
+        ("SDL.renderer.create.vulkan.physical_device", d.physical), ("SDL.renderer.create.vulkan.device", d.handle),
+    ] { let _ = sdl.Sdl.set_pointer(p, sdl.text(name), value) }
+    for (name, value) in [
+        ("SDL.renderer.create.vulkan.surface", surface.to_i64()), ("SDL.renderer.create.vulkan.graphics_queue_family_index", d.graphics.to_i64()),
+        ("SDL.renderer.create.vulkan.present_queue_family_index", d.graphics.to_i64()),
+    ] { let _ = sdl.Sdl.set_number(p, sdl.text(name), value) }
+    let r = sdl.Sdl.create_renderer_with(p)
+    sdl.Sdl.destroy_properties(p)
+    r
+}
+
+/// It can draw a `Frame.card`.
+pub fn Screen.on_card(s: Screen) -> bool { s.surface != 0 }
+
+priv fn Screen.drop_textures(mut s: Screen) needs { sdl.Sdl } {
+    if s.texture != 0 && s.known[0][1] == 0 { sdl.Sdl.destroy_texture(s.texture) }
+    for k in s.known { if k[1] != 0 { sdl.Sdl.destroy_texture(k[1]) } }
+    s.known = [[0; 2]; 8]
+    s.texture = 0
+}
+
+pub fn Screen.close(was: Screen) needs { sdl.Sdl } {
+    let s = was
+    s.drop_textures()
+    if s.red != 0 { sdl.Sdl.destroy_texture(s.red) }
+    sdl.Sdl.destroy_renderer(s.renderer)
+    if s.surface != 0 { sdl.Sdl.destroy_surface(s.instance, s.surface, 0) }
+    sdl.Sdl.destroy_window(s.window)
+}
+
+/// The most a window should take of the desktop.
+priv fn room() -> Option<(f32, f32)> needs { sdl.Sdl } {
+    let r = [0i32; 4]
+    let found = sdl.Sdl.usable_bounds(sdl.Sdl.primary_display(), mut r)
+    if found && r[2] > 0 && r[3] > 0 { .Some((r[2].to_f32() * 0.95, r[3].to_f32() * 0.9)) } else { .None }
+}
+
+/// `w` by `h` if the desktop has room for it, else as large as fits.
+priv fn within_room(w: f32, h: f32) -> (i32, i32) needs { sdl.Sdl } {
+    let scale = if room() is .Some((most_w, most_h)) { std.f32.min(1.0, std.f32.min(most_w / w, most_h / h)) } else { 1.0 }
+    (std.f32.round(w * scale).to_i32(), std.f32.round(h * scale).to_i32())
+}
+
+priv fn window_size(w: u64, h: u64) -> (i32, i32) needs { sdl.Sdl } { within_room(w.to_f32(), h.to_f32()) }
+
+/// The size of what is shown, in pixels of the video.
+pub fn Screen.shown_size(s: Screen) -> (u64, u64) { if s.turns % 2 == 0 { (s.part.w, s.part.h) } else { (s.part.h, s.part.w) } }
+
+/// Shrinks the window to the picture, without borders.
+pub fn Screen.fit(mut s: Screen) needs { sdl.Sdl } {
+    let (w, h) = (0i32, 0i32)
+    let _ = sdl.Sdl.window_size(s.window, mut w, mut h)
+    let b = s.place(w.to_f32(), h.to_f32())
+    s.resize((std.f32.round(b.w).to_i32(), std.f32.round(b.h).to_i32()), true)
+}
+
+pub fn Screen.resize_to_video(mut s: Screen) needs { sdl.Sdl } {
+    let (w, h) = s.shown_size()
+    s.resize(window_size(w, h), true)
+}
+
+/// Gives the window the shape of what is shown and leaves its area as the user had it.
+priv fn Screen.reshape(mut s: Screen) needs { sdl.Sdl } {
+    if s.unplaced { s.resize_to_video(); return }
+    let (w, h) = (0i32, 0i32)
+    let _ = sdl.Sdl.window_size(s.window, mut w, mut h)
+    let (a, b) = s.shown_size()
+    let shape = a.to_f32() / b.to_f32()
+    let wide = std.f32.sqrt(w.to_f32() * h.to_f32() * shape)
+    s.resize(within_room(wide, wide / shape), false)
+}
+
+/// `wished` is false for sizes that the user did not ask for.
+priv fn Screen.resize(mut s: Screen, size: (i32, i32), wished: bool) needs { sdl.Sdl } {
+    if s.fullscreen { s.outdated = true; return }
+    if s.hyprland {
+        let (a, b) = s.shown_size()
+        let (loose_w, loose_h) = window_size(a, b)
+        s.ask = .Some(veincast.desk.Ask { w: size.0, h: size.1, loose_w, loose_h, may_float: wished, center: s.unplaced })
+    } else { let _ = sdl.Sdl.set_window_size(s.window, size.0, size.1) }
+    s.unplaced = false
+}
+
+/// Shows only `part` of the video from now on.
+pub fn Screen.show(mut s: Screen, part: veincast.bars.Region) needs { sdl.Sdl } {
+    s.part = part
+    s.reshape()
+}
+
+pub fn Screen.toggle_fullscreen(mut s: Screen) needs { sdl.Sdl } {
+    s.fullscreen = !s.fullscreen
+    let _ = sdl.Sdl.set_fullscreen(s.window, s.fullscreen)
+    if !s.fullscreen && s.outdated {
+        s.outdated = false
+        s.resize_to_video()
+    }
+}
+
+pub fn Screen.turn(mut s: Screen, by: u32) needs { sdl.Sdl } {
+    s.turns = (s.turns + by) % 4
+    if by % 2 == 1 { s.reshape() }
+}
+
+/// Where the turned part goes in `w` by `h`.
+priv fn Screen.place(s: Screen, w: f32, h: f32) -> Box {
+    let (a, b) = s.shown_size()
+    if a == 0 || b == 0 { return Box { x: 0.0, y: 0.0, w, h } }
+    let scale = std.f32.min(w / a.to_f32(), h / b.to_f32())
+    let (pw, ph) = (a.to_f32() * scale, b.to_f32() * scale)
+    Box { x: (w - pw) / 2.0, y: (h - ph) / 2.0, w: pw, h: ph }
+}
+
+/// The place in the video under a place in the window, clamped into it. The flag says whether it was inside.
+pub fn Screen.spot(s: Screen, x: f32, y: f32) -> (veincast.control.Spot, bool) needs { sdl.Sdl } {
+    let (w, h) = (0i32, 0i32)
+    let _ = sdl.Sdl.window_size(s.window, mut w, mut h)
+    let b = s.place(w.to_f32(), h.to_f32())
+    let (u, v) = ((x - b.x) / b.w, (y - b.y) / b.h)
+    let inside = u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0
+    let (fx, fy) = match s.turns { 0 => (u, v), 1 => (v, 1.0 - u), 2 => (1.0 - u, 1.0 - v), _ => (1.0 - v, u) }
+    let g = s.part
+    let at = veincast.control.Spot { x: g.x.to_i32() + along(fx, g.w), y: g.y.to_i32() + along(fy, g.h), w: s.width.to_u32(), h: s.height.to_u32() }
+    (at, inside)
+}
+
+priv fn along(f: f32, size: u64) -> i32 { std.num.clamp((f * size.to_f32()).to_i32(), 0, size.to_i32() - 1) }
+
+/// Takes a picture to draw, and uploads it unless it is on the card already. One of a new size needs a new
+/// part too: see `show`.
+pub fn Screen.update(mut s: Screen, f: veincast.video.Frame) needs { sdl.Sdl } fails { NoWindow } {
+    let on_card = f.card is .Some(_) && s.on_card()
+    if f.width != s.width || f.height != s.height || f.signal != s.signal || (s.texture != 0 && on_card != (s.known[0][1] != 0)) {
+        s.drop_textures()
+        s.width = f.width
+        s.height = f.height
+        s.signal = f.signal
+    }
+    if on_card && f.card is .Some(p) {
+        let at = s.known.find_index({ k => k[0] == p.image || k[1] == 0 }) ?? 0
+        if s.known[at][0] != p.image {
+            if s.known[at][1] != 0 { sdl.Sdl.destroy_texture(s.known[at][1]) }
+            s.known[at] = [p.image, make_texture(s.renderer, f.width, f.height, colorspace(f.signal), p.image)]
+        }
+        s.texture = s.known[at][1]
+        if s.texture == 0 { fail NoWindow { what: sdl.error() } }
+        return
+    }
+    if s.texture == 0 {
+        s.texture = make_texture(s.renderer, f.width, f.height, colorspace(f.signal))
+        if s.texture == 0 { fail NoWindow { what: sdl.error() } }
+    }
+    let luma = f.width * f.height
+    let half = f.width / 2
+    let chroma = half * (f.height / 2)
+    let p = f.pixels.view_of()
+    let _ = sdl.Sdl.update_yuv(s.texture, 0, p[..luma], f.width.to_i32(), p[luma..luma + chroma], half.to_i32(), p[luma + chroma..luma + 2 * chroma], half.to_i32())
+}
+
+priv fn make_texture(renderer: u64, width: u64, height: u64, colors: i64, image: u64 = 0) -> u64 needs { sdl.Sdl } {
+    let props = sdl.Sdl.create_properties()
+    for (name, value) in [
+        ("SDL.texture.create.format", if image != 0 { sdl.PIXELS_NV12 } else { sdl.PIXELS_IYUV }),
+        ("SDL.texture.create.access", if image != 0 { sdl.ACCESS_STATIC } else { sdl.ACCESS_STREAMING }),
+        ("SDL.texture.create.width", width.to_i64()), ("SDL.texture.create.height", height.to_i64()),
+        ("SDL.texture.create.colorspace", colors), ("SDL.texture.create.vulkan.texture", image.to_i64()),
+    ] { let _ = sdl.Sdl.set_number(props, sdl.text(name), value) }
+    let t = sdl.Sdl.create_texture(renderer, props)
+    sdl.Sdl.destroy_properties(props)
+    t
+}
+
+priv const BT709: i64 = 0x2110_0421
+
+/// `SDL_Colorspace` for what the stream says. Without a word on it, BT.709 like scrcpy.
+priv fn colorspace(s: transfuse.media.Signal) -> i64 {
+    let full = s.full_range ?? false
+    match s.matrix {
+        5 | 6 => if full { 0x2210_18c6 } else { 0x2110_18c6 },
+        _ => if full { 0x2210_0421 } else { BT709 },
+    }
+}
+
+pub fn Screen.draw(mut s: Screen, locked: bool) needs { sdl.Sdl } {
+    let r = s.renderer
+    let _ = sdl.Sdl.set_draw_color(r, 0, 0, 0, 255)
+    let _ = sdl.Sdl.clear(r)
+    let (w, h) = (0i32, 0i32)
+    let _ = sdl.Sdl.output_size(r, mut w, mut h)
+    if s.texture != 0 { let _ = sdl.Sdl.draw_rotated(r, s.texture, 0, s.spread(w.to_f32(), h.to_f32()), 90.0 * s.turns.to_f64(), 0, 0) }
+    if locked { s.draw_lock(w.to_f32(), h.to_f32()) }
+    let _ = sdl.Sdl.present(r)
+}
+
+/// The box of the whole upright picture that puts the part in its place, the rest being black or outside
+/// the window. SDL then turns it around its middle.
+priv fn Screen.spread(s: Screen, w: f32, h: f32) -> [f32; 4] {
+    let b = s.place(w, h)
+    let scale = b.w / s.shown_size().0.to_f32()
+    let (pw, ph) = (s.width.to_f32() * scale, s.height.to_f32() * scale)
+    let g = s.part
+    // From the middle of the part to that of the picture, first upright.
+    let (dx, dy) = (pw / 2.0 - (g.x.to_f32() + g.w.to_f32() / 2.0) * scale, ph / 2.0 - (g.y.to_f32() + g.h.to_f32() / 2.0) * scale)
+    let (tx, ty) = match s.turns { 0 => (dx, dy), 1 => (-dy, dx), 2 => (-dx, -dy), _ => (dy, -dx) }
+    [b.x + b.w / 2.0 + tx - pw / 2.0, b.y + b.h / 2.0 + ty - ph / 2.0, pw, ph]
+}
+
+priv fn Screen.draw_lock(mut s: Screen, w: f32, h: f32) needs { sdl.Sdl } {
+    if s.red == 0 {
+        s.red = make_texture(s.renderer, 2, 2, BT709)
+        if s.red == 0 { return }
+        let _ = sdl.Sdl.update_yuv(s.red, 0, [89, 89, 89, 89], 2, [110], 1, [205], 1)
+    }
+    let t = std.f32.max(4.0, std.f32.round(std.f32.min(w, h) / 150.0))
+    for strip in [[0f32, 0.0, w, t], [0.0, h - t, w, t], [0.0, 0.0, t, h], [w - t, 0.0, t, h]] {
+        let _ = sdl.Sdl.draw_rotated(s.renderer, s.red, 0, strip, 0.0, 0, 0)
+    }
+}

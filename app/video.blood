@@ -1,0 +1,193 @@
+/// Decodes the video on its own thread and leaves the newest picture for the main one.
+namespace veincast.video
+
+priv const H264: u32 = 0x6832_3634
+
+/// A picture, on the graphics card or as I420 with its planes one after the other.
+pub struct Frame {
+    pub pixels: std.bytes.Bytes
+    pub card: Option<gpu.Picture> = .None
+    pub width: u64
+    pub height: u64
+    pub signal: transfuse.media.Signal
+    /// When its packet had arrived, and how long decoding took.
+    pub arrived: u64
+    pub decoding: u64
+}
+
+pub fn Frame.new() -> Frame { Frame { pixels: std.bytes.Bytes.new(), width: 0, height: 0, signal: transfuse.media.Signal {}, arrived: 0, decoding: 0 } }
+
+/// What `bars` needs to know of it.
+pub fn Frame.shape(f: Frame) -> veincast.bars.Shape { veincast.bars.Shape { w: f.width, h: f.height, full_range: f.signal.full_range ?? false } }
+/// Empty if the card has it.
+pub fn Frame.luma(f: Frame) -> [u8] { f.pixels.view_of()[..std.num.min(f.pixels.len(), f.width * f.height)] }
+
+pub struct Mailbox {
+    pub frame: Frame
+    /// The main thread hasn't taken it yet.
+    pub fresh: bool
+    /// Pictures that a newer one replaced before they were shown.
+    pub skipped: u64
+}
+
+pub fn Mailbox.new() -> Mailbox { Mailbox { frame: Frame.new(), fresh: false, skipped: 0 } }
+
+/// What the thread that started the server needs to know of its stream.
+pub enum News {
+    /// The first packet has come.
+    Runs,
+    /// The server left before that, so its encoder may not like its settings.
+    Refused,
+}
+
+pub fn run(fd: Option<std.os.Fd>, mailbox: std.sync.Mutex<Mailbox>, over: std.sync.Atomic<bool>, outbox: std.sync.Channel<std.bytes.Bytes>, card: std.sync.Mutex<Card>, news: std.sync.Channel<News>) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, sdl.Sdl, gpu.Vk } {
+    let .Some(from) = fd else { return }
+    let runs = false
+    try { decode(from, mailbox, over, outbox, card, news, mut runs)? } catch {
+        std.sys.IoError { .. } => {},
+        veincast.link.BadStream { what } => std.sys.Stdio.eprintln("video: $what"),
+        transfuse.media.Error.Malformed { what } | transfuse.media.Error.Truncated { what } | transfuse.media.Error.Unsupported { what } => std.sys.Stdio.eprintln("video: $what"),
+    }
+    if !runs && !over.load(.Relaxed) && news.try_send(.Refused).is_ok() { return }
+    veincast.notify(veincast.ENDED)
+}
+
+/// The graphics card. It takes a moment to open.
+pub enum Card { Opening, Missing, Open { device: gpu.Device } }
+
+/// Opens it for `card`, on a thread that has nothing else to do.
+pub fn open_card(card: std.sync.Mutex<Card>) needs { std.sys.Stdio, gpu.Vk } {
+    let found = try { Card.Open { device: gpu.Device.open()? } } catch {
+        gpu.Unavailable { what } => {
+            std.sys.Stdio.eprintln("video: $what; decoding without the graphics card")
+            Card.Missing
+        },
+    }
+    card.with { mut c => c = found }
+}
+
+priv fn decode(fd: std.os.Fd, mailbox: std.sync.Mutex<Mailbox>, over: std.sync.Atomic<bool>, outbox: std.sync.Channel<std.bytes.Bytes>, card: std.sync.Mutex<Card>, news: std.sync.Channel<News>, mut runs: bool) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, sdl.Sdl, gpu.Vk } fails { std.sys.IoError, veincast.link.BadStream, transfuse.media.Error } {
+    let codec = veincast.link.read_codec(fd)?
+    if codec is .None { return }
+    if codec != Option.Some(H264) { fail veincast.link.BadStream { what: "unknown codec" } }
+    let live = transfuse.h264.Live.new()
+    // Never closed: the window may outlive this thread, and draws its pictures. It goes with the process.
+    let cards: Vec<gpu.Live> = []
+    let on_card = false
+    let started = false
+    let recovery = Recovery {}
+    let sets = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    let next = Frame.new()
+    loop {
+        match veincast.link.read_packet(fd, mut data, over)? {
+            .End => { return },
+            .Session { .. } => {},
+            .Media { config, key, .. } => {
+                let arrived = std.perf.now_ns()
+                if !runs {
+                    runs = true
+                    let _ = news.try_send(.Runs)
+                }
+                let drawn = false
+                if next.card is .Some(old) {
+                    cards[0].give_back(old)
+                    next.card = .None
+                }
+                if config {
+                    sets.clear()
+                    sets.push_bytes(data)
+                    if !started { continue }
+                }
+                if recovery.waits && !key {
+                    if arrived - recovery.asked > PATIENCE_NS && !recovery.ask(outbox) { fail veincast.link.BadStream { what: "the device sends no key picture" } }
+                    continue
+                }
+                if !started || recovery.waits { data = with_sets(sets, data) }
+                recovery.waits = false
+                if !started {
+                    started = true
+                    match card.with({ mut c => c }) {
+                        .Open { device } => try { cards.push(gpu.Live.new(device)?) } catch { gpu.Unavailable { .. } => {} },
+                        // Waiting for it would hold up the first picture.
+                        .Opening => std.sys.Stdio.eprintln("video: the graphics card is not ready; decoding without it"),
+                        .Missing => {},
+                    }
+                    on_card = !cards.is_empty()
+                }
+                loop {
+                    let done = if on_card {
+                        try cards[0].push(data) { picture, signal =>
+                            next.card = .Some(picture)
+                            next.width = picture.width
+                            next.height = picture.height
+                            next.signal = signal
+                            drawn = true
+                        }
+                    } else {
+                        try live.push(data) { picture, signal =>
+                            next.pixels.clear()
+                            picture.write_raw(mut next.pixels)
+                            next.width = picture.crop.width
+                            next.height = picture.crop.height
+                            next.signal = signal
+                            drawn = true
+                        }
+                    }
+                    let .Err(e) = done else { break }
+                    if on_card && (e is .Unsupported { .. } || recovery.is_recent()) {
+                        std.sys.Stdio.eprintln("video: ${e.message()}; decoding without the graphics card")
+                        on_card = false
+                        if key {
+                            data = with_sets(sets, data)
+                            continue
+                        }
+                    } else {
+                        std.sys.Stdio.eprintln("video: ${e.message()}; asking for a new start")
+                        if !on_card { live = transfuse.h264.Live.new() }
+                    }
+                    if !recovery.ask(outbox) { fail e }
+                    break
+                }
+                if !drawn { continue }
+                next.arrived = arrived
+                next.decoding = std.perf.now_ns() - arrived
+                let waiting = mailbox.with { mut m =>
+                    std.mem.swap(mut m.frame, mut next)
+                    if m.fresh { m.skipped += 1 }
+                    std.mem.replace(mut m.fresh, true)
+                }
+                if !waiting { veincast.notify(veincast.PICTURE) }
+            },
+        }
+    }
+}
+
+/// The parameter sets and the picture after them, as one unit.
+priv fn with_sets(sets: [u8], picture: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(sets)
+    b.push_bytes(picture)
+    b
+}
+
+/// How often in a row to ask for a new start, how long to wait for it, and how long without trouble until
+/// the next time counts as the first one again.
+priv const MOST_TRIES: u32 = 5
+priv const PATIENCE_NS: u64 = 2_000_000_000
+priv const CALM_NS: u64 = 10_000_000_000
+
+/// A picture that can't be decoded spoils all that follow, and the device sends no key picture by itself.
+priv struct Recovery { waits: bool = false, asked: u64 = 0, tries: u32 = 0 }
+
+priv fn Recovery.is_recent(r: Recovery) -> bool { r.tries > 0 && std.perf.now_ns() - r.asked < CALM_NS }
+
+/// Asks the device for a key picture and waits for it. False if that did not help often enough.
+priv fn Recovery.ask(mut r: Recovery, outbox: std.sync.Channel<std.bytes.Bytes>) -> bool {
+    if !r.is_recent() { r.tries = 0 }
+    if r.tries == MOST_TRIES { return false }
+    r.tries += 1
+    r.asked = std.perf.now_ns()
+    r.waits = true
+    outbox.try_send(veincast.control.Message.ResetVideo.encode()).is_ok()
+}

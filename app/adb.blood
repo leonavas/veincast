@@ -1,0 +1,128 @@
+namespace veincast.adb
+
+pub struct Trouble { pub what: str }
+
+/// A device behind the `adb` program.
+pub struct Device { pub adb: str, pub serial: str }
+
+priv const PORT: u16 = 5555
+
+/// Finds the device to use, with the `adb` from `locate`. `tcpip` is an address to connect to first, or
+/// "auto" to move the device from its cable to the network.
+pub fn Device.find_with(move adb: str, serial: Option<str>, tcpip: Option<str>) -> Device needs { std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Trouble } {
+    let .Some(address) = tcpip else { return choose(move adb, serial)? }
+    if address == "auto" { return choose(move adb, serial)?.unplug()? }
+    let again = address.starts_with("+")
+    let place = address[(if again { 1 } else { 0 })..].clone()
+    if !place.contains(":") { place.push(":$PORT") }
+    // It fails if there was no connection, which is fine.
+    if again { let _ = try call(adb, ["disconnect", place.clone()]) }
+    connect(adb, place)?
+}
+
+priv fn choose(move adb: str, serial: Option<str>) -> Device needs { std.sys.Process } fails { Trouble } {
+    let listing = call(adb, ["devices"])?
+    let ready: Vec<str> = []
+    let other: Vec<str> = []
+    for line in listing.lines() {
+        let parts = line.split("\t")
+        if parts.len() < 2 { continue }
+        if parts[1].trim() == "device" { ready.push(parts[0].clone()) } else { other.push("${parts[0]} (${parts[1].trim()})") }
+    }
+    if serial is .Some(s) {
+        if !ready.contains(s) { fail Trouble { what: "device $s is not ready" } }
+        return Device { adb, serial: s.clone() }
+    }
+    if ready.is_empty() {
+        if other.is_empty() { fail Trouble { what: "no device: plug one in and turn on USB debugging" } }
+        fail Trouble { what: "no device is ready: ${std.text.join(other, ", ")}" }
+    }
+    if ready.len() > 1 { fail Trouble { what: "several devices, choose one with -s: ${std.text.join(ready, ", ")}" } }
+    Device { adb, serial: ready[0].clone() }
+}
+
+/// Restarts the device's side of adb on the network, unless it is there already, and connects to it.
+priv fn Device.unplug(d: Device) -> Device needs { std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Trouble } {
+    if d.serial.contains(":") { return d.clone() }
+    let .Some(ip) = wifi_address(d.run(["shell", "ip", "route"])?) else { fail Trouble { what: "the device has no Wi-Fi address" } }
+    let port = d.network_port()
+    if port is .None {
+        std.sys.Stdio.eprintln("veincast: moving ${d.serial} to the network, port $PORT")
+        let _ = d.run(["tcpip", "$PORT"])?
+        for _ in 0..40 {
+            if (try std.tasks.sleep(std.time.millis(250))).is_err() { break }
+            port = d.network_port()
+            if port.is_some() { break }
+        }
+    }
+    let .Some(p) = port else { fail Trouble { what: "the device did not open its network port" } }
+    connect(d.adb, "$ip:$p")?
+}
+
+priv fn Device.network_port(d: Device) -> Option<u16> needs { std.sys.Process } {
+    let said = d.run(["shell", "getprop", "service.adb.tcp.port"]) ?? return .None
+    let n = std.num.parse_u64(said.trim()) ?? return .None
+    if n == 0 || n > 65535 { .None } else { .Some(n.to_u16()) }
+}
+
+/// From lines such as `192.168.1.0/24 dev wlan0 proto kernel scope link src 192.168.1.5`.
+priv fn wifi_address(routes: str) -> Option<str> {
+    for line in routes.lines() {
+        if after(line, "dev") is .Some(name) && name.starts_with("wlan") && after(line, "src") is .Some(ip) { return .Some(ip) }
+    }
+    .None
+}
+
+priv fn after(line: str, word: str) -> Option<str> {
+    let found = false
+    for w in line.split(" ") {
+        if w.is_empty() { continue }
+        if found { return .Some(w.clone()) }
+        found = w == word
+    }
+    .None
+}
+
+/// `adb connect` succeeds even when it fails, so what it says has to be read.
+priv fn connect(adb: str, place: str) -> Device needs { std.sys.Process } fails { Trouble } {
+    let said = call(adb, ["connect", place.clone()])?
+    if !said.starts_with("connected") && !said.starts_with("already connected") { fail Trouble { what: "cannot connect to $place: ${said.trim()}" } }
+    Device { adb: adb.clone(), serial: place.clone() }
+}
+
+/// `$ADB`, then the Android SDK's usual places, then the `PATH`.
+pub fn locate() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("ADB") is .Some(p) { return p.clone() }
+    let sdks: Vec<str> = []
+    if std.sys.Env.var("ANDROID_HOME") is .Some(p) { sdks.push(p.clone()) }
+    if std.sys.Env.var("HOME") is .Some(p) { sdks.push("$p/Android/Sdk") }
+    for sdk in sdks {
+        let p = "$sdk/platform-tools/adb"
+        if std.sys.Fs.exists(p) ?? false { return p }
+    }
+    "adb"
+}
+
+pub fn Device.command(d: Device, args: [str]) -> std.sys.Command {
+    let c = std.sys.command(d.adb)
+    std.sys.arg(mut c, "-s")
+    std.sys.arg(mut c, d.serial)
+    for a in args { std.sys.arg(mut c, a) }
+    c
+}
+
+/// Runs `adb` on the device and returns what it printed.
+pub fn Device.run(d: Device, args: [str]) -> str needs { std.sys.Process } fails { Trouble } { finish(d.command(args), args[0])? }
+
+priv fn call(adb: str, args: [str]) -> str needs { std.sys.Process } fails { Trouble } {
+    let c = std.sys.command(adb)
+    for a in args { std.sys.arg(mut c, a) }
+    finish(c, args[0])?
+}
+
+priv fn finish(c: std.sys.Command, name: str) -> str needs { std.sys.Process } fails { Trouble } {
+    try { std.sys.Process.run(c)?.stdout } catch {
+        std.sys.IoError { .. } => fail Trouble { what: "cannot run ${c.program}: install Android platform-tools or set ADB" },
+        std.sys.Nonzero { output } => fail Trouble { what: "adb $name failed: ${output.stderr.trim()}" },
+    }
+}

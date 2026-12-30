@@ -1,0 +1,501 @@
+/// Starts the scrcpy server on the device and connects to it.
+namespace veincast.server
+
+/// The server refuses clients of another version.
+pub const VERSION: str = "5.2"
+/// The server deletes its own file when it starts. It can't in a directory without write permission, so
+/// the file is still there the next time.
+priv const REMOTE: str = "/data/local/tmp/veincast"
+/// What our script on the device ends with if the server's file is not there.
+priv const MISSING: u8 = 77
+priv const FIRST_PORT: u16 = 27183
+priv const LAST_PORT: u16 = 27199
+priv const PATIENCE_NS: u64 = 10_000_000_000
+/// What Samsung's encoders take of `/proc/self/cmdline`, with a zero after each argument. They copy it into a
+/// buffer of 256 bytes, and a longer one aborts the server.
+priv const LIMIT: u64 = 255
+
+pub linear struct Session {
+    pub video: Option<std.os.Fd>
+    pub audio: Option<std.os.Fd>
+    pub control: Option<std.os.Fd>
+    pub model: str
+    pub process: std.sys.IoChild
+}
+
+/// What a session needs to know of this computer. Reading it takes the environment, which a forked task can't.
+pub struct Kit {
+    /// The server's file.
+    pub jar: str
+    /// Where to remember what worked on a device, if there is a place.
+    pub cache: Option<str>
+}
+
+pub fn Kit.find() -> Kit needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { veincast.adb.Trouble } {
+    let base = std.sys.Env.var("XDG_CACHE_HOME")
+    if base is .None && std.sys.Env.var("HOME") is .Some(home) { base = .Some("$home/.cache") }
+    Kit { jar: find_jar()?, cache: if base is .Some(b) && b.starts_with("/") { .Some("$b/veincast") } else { .None } }
+}
+
+/// How hard to push the encoder, from fast to what every device takes.
+@derive(Copy, Eq)
+priv enum Plan {
+    /// The older of the two encoders in a Samsung with an Exynos chip, and at full speed.
+    Exynos,
+    /// The device's own choice at full speed.
+    Hurried,
+    Plain,
+}
+
+priv fn Plan.name(p: Plan) -> str { match p { .Exynos => "exynos", .Hurried => "hurried", .Plain => "plain" } }
+priv fn Plan.named(s: str) -> Option<Plan> { match s { "exynos" => .Some(.Exynos), "hurried" => .Some(.Hurried), "plain" => .Some(.Plain), _ => .None } }
+priv fn Plan.next(p: Plan) -> Option<Plan> { match p { .Exynos => .Some(.Hurried), .Hurried => .Some(.Plain), .Plain => .None } }
+
+priv enum Setback {
+    /// The server left before it connected.
+    Ended { code: Option<u8> },
+    Broken { what: str },
+}
+
+/// The way to a session that shows something. An encoder may refuse its settings, which only comes out once
+/// the streams should run: `connect` doesn't wait for it, and `retreat` prepares the next try.
+pub struct Attempt {
+    pub device: veincast.adb.Device
+    options: veincast.Options
+    cache: Option<str>
+    jar: Jar
+    args: Vec<str>
+    plan: Plan
+    known: Option<Note>
+    /// Of Android on the device, or empty if we don't know it.
+    build: str
+    /// The server's file was looked at, and a new one was pushed.
+    checked: bool = false
+    pushed: bool = false
+    refused: bool = false
+    crashed: bool = false
+    lost: Vec<str>
+}
+
+pub fn Attempt.new(device: veincast.adb.Device, o: veincast.Options, kit: Kit) -> Attempt needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { veincast.adb.Trouble } {
+    let known: Option<Note> = if chooses(o) { Note.read(kit.cache, device.serial) } else { .None }
+    let a = Attempt { device: device.clone(), options: o.clone(), cache: kit.cache.clone(), jar: Jar.read(kit.jar)?, args: arguments(o)?, plan: .Plain, known: known.clone(), build: "", lost: [] }
+    if known is .Some(n) {
+        a.plan = n.plan
+        a.build = n.build.clone()
+    } else if chooses(o) {
+        a.plan = if a.check()?.exynos { .Exynos } else { .Hurried }
+    } else if !o.no_video && !o.power_saving { a.plan = .Hurried }
+    a
+}
+
+/// Whether the encoder is up to us.
+priv fn chooses(o: veincast.Options) -> bool { !o.no_video && !o.power_saving && o.video_encoder is .None }
+
+priv fn Attempt.check(mut a: Attempt) -> Found needs { std.sys.Process } fails { veincast.adb.Trouble } {
+    let found = prepare(a.device, a.jar)?
+    a.checked = true
+    a.pushed = !found.had
+    a.build = found.build.clone()
+    found
+}
+
+/// Starts the server and waits until it has connected.
+pub fn Attempt.connect(mut a: Attempt) -> Session needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.tasks.Tasks } fails { veincast.adb.Trouble } {
+    let id = session_id()
+    let tunnel = Tunnel.open(a.device, "localabstract:scrcpy_$id", a.options.force_adb_forward)?
+    defer tunnel.close()
+    loop {
+        // Without the build it may be a Samsung.
+        let limited = !a.options.no_video && (a.build.is_empty() || a.build.starts_with("samsung/"))
+        let line = Line.fit(a.args, id, a.plan, a.options, tunnel.forward, limited)
+        if limited && line.size() > LIMIT {
+            if a.build.is_empty() { let _ = a.check()?; if !a.build.is_empty() { continue } }
+            fail veincast.adb.Trouble { what: "the options make the server's command line ${line.size()} characters long, and this device's encoder crashes above $LIMIT: leave some out" }
+        }
+        a.lost = line.lost
+        match try launch(a, id, limited, mut tunnel) {
+            .Ok(s) => {
+                a.pushed = false
+                return s
+            },
+            .Err(.Broken { what }) => fail veincast.adb.Trouble { what },
+            .Err(.Ended { code }) => {
+                if a.checked || a.check()?.had && code != Option.Some(MISSING) { fail veincast.adb.Trouble { what: "the server ended early" } }
+            },
+        }
+    }
+}
+
+/// The stream runs: remembers how.
+pub fn Attempt.settle(a: Attempt) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !a.lost.is_empty() { std.sys.Stdio.eprintln("veincast: with this many options the device has no room for ${std.text.join(a.lost, ", ")}, so the picture comes later") }
+    if !chooses(a.options) || a.crashed || a.options.video_codec_options is .Some(_) { return }
+    if a.known is .Some(n) {
+        // After an update of Android the plan has to be found again.
+        let build = if a.checked { a.build.clone() } else { a.device.run(["shell", "getprop", "ro.build.fingerprint"]) ?? return }
+        if !build.trim().is_empty() && build.trim() != n.build { Note.forget(a.cache, a.device.serial); return }
+        if n.plan == a.plan { return }
+    }
+    if a.build.is_empty() { return }
+    Note { build: a.build.clone(), plan: a.plan, until: if a.refused { std.sys.Clock.wall().ns / 1_000_000_000 + WEEK } else { 0 } }.write(a.cache, a.device.serial)
+}
+
+/// The server left before the first picture. Fails if there is nothing gentler to try.
+pub fn Attempt.retreat(mut a: Attempt, mut process: std.sys.IoChild) fails { veincast.adb.Trouble } {
+    // A shell gives 128 and more for a signal. That says nothing of the encoder, so it isn't remembered.
+    let crashed = (process.wait_within(1_000_000_000) ?? .None) is .Some(.Code { code }) && code >= 128
+    let .Some(next) = a.plan.next() else { fail veincast.adb.Trouble { what: if crashed { "the server crashed on the device" } else { "the device could not encode the video" } } }
+    if crashed { a.crashed = true } else { a.refused = true }
+    a.plan = next
+}
+
+/// How long to believe that an encoder refused us. It may only have been busy.
+priv const WEEK: i64 = 604800
+
+/// What worked on a device the last time.
+priv struct Note { build: str, plan: Plan, until: i64 }
+
+priv fn Note.place(cache: Option<str>, serial: str) -> Option<str> {
+    let .Some(dir) = cache else { return .None }
+    let digest = std.crypto.sha256(std.bytes.of_str(serial))
+    .Some("$dir/encoder-${std.enc.hex_str(digest[..8])}")
+}
+
+/// `None` as well if it is damaged or too old, which leads to a new one.
+priv fn Note.read(cache: Option<str>, serial: str) -> Option<Note> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(path) = Note.place(cache, serial) else { return .None }
+    let text = std.sys.Fs.read_text(path) ?? return .None
+    let lines = text.split("\n")
+    if lines.len() < 3 || lines[0].is_empty() { return .None }
+    let .Some(plan) = Plan.named(lines[1]) else { return .None }
+    let until = std.num.parse_i64(lines[2]) ?? return .None
+    if until != 0 && until < std.sys.Clock.wall().ns / 1_000_000_000 { return .None }
+    .Some(Note { build: lines[0].clone(), plan, until })
+}
+
+priv fn Note.write(n: Note, cache: Option<str>, serial: str) needs { std.sys.Fs } {
+    let (.Some(dir), .Some(path)) = (cache.clone(), Note.place(cache, serial)) else { return }
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str("${n.build}\n${n.plan.name()}\n${n.until}\n"))
+}
+
+priv fn Note.forget(cache: Option<str>, serial: str) needs { std.sys.Fs } { if Note.place(cache, serial) is .Some(path) { let _ = try std.sys.Fs.remove(path) } }
+
+/// The server's file here, and its place on the device. Its hash is in the name, so another one never replaces it.
+priv struct Jar { here: str, there: str, hash: str }
+
+priv fn Jar.read(path: str) -> Jar needs { std.sys.Fs } fails { veincast.adb.Trouble } {
+    let .Ok(data) = try std.sys.Fs.read(path) else { fail veincast.adb.Trouble { what: "cannot read $path" } }
+    let hash = std.enc.hex_str(std.crypto.sha256(data))
+    Jar { here: path.clone(), there: "$REMOTE/server-$VERSION-${hash[..12]}.jar", hash }
+}
+
+priv struct Found { had: bool, build: str, exynos: bool }
+
+/// Brings the server's file to the device if it is missing or damaged, and looks at what the device is. The
+/// file only gets its name in `run_server`, once it is whole.
+priv fn prepare(d: veincast.adb.Device, jar: Jar) -> Found needs { std.sys.Process } fails { veincast.adb.Trouble } {
+    let p = jar.there
+    let said = d.run(["shell", "if [ \"$$(sha256sum <$p 2>/dev/null)\" = \"${jar.hash}  -\" ]; then echo same; else mkdir -p $REMOTE; chmod 755 $REMOTE; rm -f $p; echo new; fi; getprop ro.build.fingerprint; grep -qs $EXYNOS /vendor/etc/media_codecs*.xml && echo exynos; true"])?
+    let lines = said.split("\n")
+    let had = lines[0].trim() == "same"
+    if !had { d.run(["push", jar.here.clone(), "$p.part"])? }
+    Found { had, build: if lines.len() > 1 { lines[1].trim().clone() } else { "" }, exynos: lines.len() > 2 && lines[2].trim() == "exynos" }
+}
+
+priv const EXYNOS: str = "OMX.Exynos.AVC.Encoder"
+
+/// The server's command line, without what comes before the shell's `exec`.
+priv struct Line { name: str, args: Vec<str>, lost: Vec<str> }
+
+/// With `limited`, drops what fits least into `LIMIT`: first what costs nothing, then ours with the least gain.
+/// The user's options always stay.
+priv fn Line.fit(args: [str], id: str, p: Plan, o: veincast.Options, forward: bool, limited: bool) -> Line {
+    let l = Line.of(args, id, p, o, forward, 0)
+    if !limited { return l }
+    for cut in 1..7 {
+        if l.size() <= LIMIT { break }
+        l = Line.of(args, id, p, o, forward, cut)
+    }
+    l
+}
+
+priv fn Line.of(args: [str], id: str, p: Plan, o: veincast.Options, forward: bool, cut: u64) -> Line {
+    let a: Vec<str> = ["/", "com.genymobile.scrcpy.Server", VERSION.clone(), "scid=$id"]
+    let codec: Vec<str> = []
+    let lost: Vec<str> = []
+    let theirs = o.video_codec_options ?? ""
+    if cut < 2 { a.push("log_level=info") }
+    if forward { a.push("tunnel_forward=true") }
+    for s in args { a.push(s.clone()) }
+    if p != .Plain {
+        // The server would try again with a smaller picture, but the next plan can do the full one.
+        if cut < 3 { a.push("downsize_on_error=false") }
+        if !has_key(theirs, "operating-rate") { if cut < 6 { codec.push("operating-rate=32767") } else { lost.push("operating-rate") } }
+        // After a decoding error only RESET_VIDEO brings another key frame, and that takes the control socket.
+        if !o.no_control && !has_key(theirs, "i-frame-interval") { if cut < 4 { codec.push("i-frame-interval=-1") } else { lost.push("i-frame-interval") } }
+    }
+    if !theirs.is_empty() { codec.push(theirs.clone()) }
+    if !codec.is_empty() { a.push("video_codec_options=${std.text.join(codec, ",")}") }
+    if o.video_encoder is .Some(v) { a.push("video_encoder=$v") } else if p == .Exynos { if cut < 5 { a.push("video_encoder=$EXYNOS") } else { lost.push(EXYNOS.clone()) } }
+    Line { name: if cut < 1 { "app_process" } else { "v" }, args: a, lost }
+}
+
+/// As the device counts it.
+priv fn Line.size(l: Line) -> u64 {
+    let n = l.name.len() + 1
+    for a in l.args { n += a.len() + 1 }
+    n
+}
+
+priv fn has_key(options: str, key: str) -> bool {
+    for one in options.split(",") { if one.starts_with("$key=") || one.starts_with("$key:") { return true } }
+    false
+}
+
+/// One try. The server only complains aloud if we have no other plan, or if this one has worked before.
+priv fn launch(a: Attempt, id: str, limited: bool, mut tunnel: Tunnel) -> Session needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { Setback } {
+    let o = a.options
+    let loud = a.plan == .Plain || a.known is .Some(n) && n.plan == a.plan
+    let child = run_server(a, Line.fit(a.args, id, a.plan, o, tunnel.forward, limited), loud)?
+    if !tunnel.settle() {
+        std.sys.IoChild.abort(move child)
+        // Some connections over Wi-Fi can't do `adb reverse`.
+        if tunnel.forward || !tunnel.turn(a.device) { fail .Broken { what: "adb can't open a tunnel to the device" } }
+        child = run_server(a, Line.fit(a.args, id, a.plan, o, true, limited), loud)?
+    }
+    let ends: Vec<Option<std.os.Fd>> = Vec.new_linear()
+    let failure: Option<Setback> = .None
+    let first = true
+    for want in [!o.no_video, !o.no_audio, !o.no_control] {
+        if !want || !(failure is .None) { ends.push_linear(.None); continue }
+        match try tunnel.next_peer(first, mut child) {
+            .Ok(fd) => ends.push_linear(.Some(move fd)),
+            .Err(e) => { failure = .Some(e); ends.push_linear(.None) },
+        }
+        first = false
+    }
+    let control = take_end(mut ends)
+    let audio = take_end(mut ends)
+    let video = take_end(mut ends)
+    ends.drain_with { move x => close_end(move x) }
+    let s = Session { video: move video, audio: move audio, control: move control, model: "", process: move child }
+    if failure is .None {
+        match s.greet() {
+            .Some(m) => { s.model = m },
+            .None => { failure = .Some(.Broken { what: "the server closed the connection" }) },
+        }
+    }
+    if failure is .Some(e) {
+        let Session { video, audio, control, process, .. } = move s
+        close(move video, move audio, move control, move process)
+        fail e
+    }
+    s
+}
+
+/// The server lives as long as the input of its shell is open. Its sockets end it too, but only once it uses
+/// them, and with a still screen and without control that can take forever.
+priv fn run_server(a: Attempt, l: Line, loud: bool) -> std.sys.IoChild needs { std.sys.Process } fails { Setback } {
+    let p = a.jar.there
+    let line = if a.pushed { "mv $p.part $p && chmod 555 $REMOTE; " } else { "" }
+    line.push("[ -f $p ] || exit $MISSING; export CLASSPATH=$p; exec 3<&0; ")
+    line.push(if l.name == "app_process" { "exec app_process" } else { "exec -a ${l.name} app_process" })
+    for one in l.args { line.push(" $one") }
+    line.push(" </dev/null 3<&- & s=$$!; { read -r _ <&3; sleep 2 3<&-; kill $$s; } >/dev/null 2>&1 & w=$$!; wait $$s; c=$$?; kill $$w 2>/dev/null; exit $$c")
+    let made = try std.sys.spawn_io(a.device.command(["shell", line]), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Inherit, stderr: if loud { .Inherit } else { .Null }, own_group: true, reset_sigpipe: true })
+    let .Ok(child) = move made else { fail .Broken { what: "cannot start the server" } }
+    child
+}
+
+priv fn take_end(mut ends: Vec<Option<std.os.Fd>>) -> Option<std.os.Fd> { ends.pop_linear() ?? .None }
+priv fn close_end(move end: Option<std.os.Fd>) needs { std.sys.Net } { if move end is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
+
+pub fn Session.into_parts(move s: Session) -> (Option<std.os.Fd>, Option<std.os.Fd>, Option<std.os.Fd>, std.sys.IoChild, str) {
+    let Session { video, audio, control, model, process } = move s
+    (move video, move audio, move control, move process, move model)
+}
+
+/// Closing the sockets tells the server to restore the device and leave, which takes it a moment.
+pub fn close(move video: Option<std.os.Fd>, move audio: Option<std.os.Fd>, move control: Option<std.os.Fd>, move process: std.sys.IoChild) needs { std.sys.Net, std.sys.Process } {
+    close_end(move video)
+    close_end(move audio)
+    close_end(move control)
+    let _ = process.wait_within(1_000_000_000) ?? .None
+    std.sys.IoChild.abort(move process)
+}
+
+/// The first socket starts with 64 bytes for the name of the device.
+priv fn Session.greet(s: Session) -> Option<str> needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    let whole = false
+    if s.video is .Some(fd) { whole = veincast.link.read_exact(fd, mut b, 64) ?? false }
+    else if s.audio is .Some(fd) { whole = veincast.link.read_exact(fd, mut b, 64) ?? false }
+    if !whole { return .None }
+    let n = std.bytes.find_byte(b, 0, 64, 0)
+    .Some(std.text.from_utf8_slice(b.view_of()[..n]) ?? "Android")
+}
+
+pub fn find_jar() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { veincast.adb.Trouble } {
+    if std.sys.Env.var("VEINCAST_SERVER") is .Some(p) { return p.clone() }
+    let name = "scrcpy-server-v$VERSION"
+    let me = std.sys.Process.self_path() ?? ""
+    let here = std.path.parent(me) ?? "."
+    for p in ["$here/$name", "$here/../server/$name", "$here/../share/veincast/$name"] { if std.sys.Fs.exists(p) ?? false { return p.clone() } }
+    fail veincast.adb.Trouble { what: "cannot find $name beside the program: set VEINCAST_SERVER" }
+}
+
+priv fn session_id() -> str needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(4) ?? [0, 0, 0, 1]
+    b[0] = b[0] & 127
+    std.enc.hex_str(b)
+}
+
+priv fn arguments(o: veincast.Options) -> Vec<str> fails { veincast.adb.Trouble } {
+    let a: Vec<str> = []
+    if o.no_video { a.push("video=false") }
+    a.push(if o.no_audio { "audio=false" } else { "audio_codec=raw" })
+    if o.no_control { a.push("control=false") }
+    if o.max_size is .Some(n) { a.push("max_size=$n") }
+    if o.video_bit_rate is .Some(s) {
+        let .Some(n) = veincast.parse_rate(s) else { fail veincast.adb.Trouble { what: "not a bit rate: $s" } }
+        if n != 8_000_000 { a.push("video_bit_rate=$n") }
+    }
+    if o.display_id is .Some(n) { a.push("display_id=$n") }
+    for (name, value) in [("max_fps", o.max_fps.clone()), ("crop", o.crop.clone()), ("new_display", o.new_display.clone()), ("audio_source", o.audio_source.clone())] {
+        if value is .Some(v) { a.push("$name=$v") }
+    }
+    if o.audio_dup { a.push("audio_dup=true") }
+    if o.stay_awake { a.push("stay_awake=true") }
+    if o.keep_active { a.push("keep_active=true") }
+    if o.show_touches { a.push("show_touches=true") }
+    if o.power_off_on_close { a.push("power_off_on_close=true") }
+    if o.no_clipboard_autosync { a.push("clipboard_autosync=false") }
+    // Without this the server starts a second process that puts back what the options or a shortcut changed.
+    if o.no_control && !o.stay_awake && !o.keep_active && !o.show_touches && !o.power_off_on_close { a.push("cleanup=false") }
+    let theirs: Vec<str> = []
+    for value in [o.video_encoder.clone(), o.video_codec_options.clone()] { if value is .Some(v) { theirs.push(v.clone()) } }
+    for s in theirs { if !is_plain(s) { fail veincast.adb.Trouble { what: "a value has characters the device's shell would read: $s" } } }
+    for s in a { if !is_plain(s) { fail veincast.adb.Trouble { what: "a value has characters the device's shell would read: $s" } } }
+    a
+}
+
+/// The device runs the arguments through a shell, so they can't have anything special to it.
+priv fn is_plain(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c <= 32 || ";'\"*$$?&`#\\|<>[]{}()!~".contains(s[i..i + 1]) { return false }
+    }
+    true
+}
+
+/// `adb reverse` or `adb forward`. A shell of its own takes it down once we close its input or die.
+priv linear struct Tunnel { listener: Option<std.os.Fd>, port: u16, socket: str, keeper: Vec<std.sys.IoChild>, forward: bool, up: bool }
+
+priv const KEEPER: str = "trap '' PIPE; \"$$0\" -s \"$$1\" \"$$2\" \"$$3\" \"$$4\" >/dev/null 2>&1 || exit 1; echo up; read -r _; exec \"$$0\" -s \"$$1\" \"$$2\" --remove \"$$3\" >/dev/null 2>&1"
+
+priv fn Tunnel.keep(mut t: Tunnel, d: veincast.adb.Device, kind: str, from: str, to: str) needs { std.sys.Process } {
+    let c = std.sys.command("sh")
+    for a in ["-c", KEEPER.clone(), d.adb.clone(), d.serial.clone(), kind.clone(), from.clone(), to.clone()] { std.sys.arg(mut c, a) }
+    let made = try std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })
+    if move made is .Ok(child) { t.keeper.push_linear(move child) }
+}
+
+/// Doesn't wait for `adb reverse`: the server takes much longer to need it.
+priv fn Tunnel.open(d: veincast.adb.Device, socket: str, force_forward: bool) -> Tunnel needs { std.sys.Net, std.sys.Process, std.tasks.Tasks } fails { veincast.adb.Trouble } {
+    if !force_forward {
+        for port in FIRST_PORT..=LAST_PORT {
+            let made = try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 3 })
+            let .Ok(fd) = move made else { continue }
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let t = Tunnel { listener: .Some(move fd), port, socket: socket.clone(), keeper: Vec.new_linear(), forward: false, up: false }
+            t.keep(d, "reverse", socket, "tcp:$port")
+            return t
+        }
+    }
+    let t = Tunnel { listener: .None, port: 0, socket: socket.clone(), keeper: Vec.new_linear(), forward: true, up: false }
+    if !t.turn(d) { Tunnel.close(move t); fail veincast.adb.Trouble { what: "adb can't open a tunnel to the device" } }
+    t
+}
+
+/// Changes to `adb forward`.
+priv fn Tunnel.turn(mut t: Tunnel, d: veincast.adb.Device) -> bool needs { std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    if std.mem.take(mut t.listener) is .Some(l) { std.sys.Net.close_quiet(move l) }
+    t.forward = true
+    for port in FIRST_PORT..=LAST_PORT {
+        t.let_go()
+        t.port = port
+        t.keep(d, "forward", "tcp:$port", t.socket.clone())
+        if t.settle() { return true }
+        if is_cancelled() { break }
+    }
+    false
+}
+
+/// Whether it is up.
+priv fn Tunnel.settle(mut t: Tunnel) -> bool {
+    let b = std.bytes.Bytes.new()
+    if !t.up && !t.keeper.is_empty() { t.up = (t.keeper[0].read_stdout_within(mut b, PATIENCE_NS) ?? 0) > 0 }
+    t.up
+}
+
+priv fn Tunnel.let_go(mut t: Tunnel) needs { std.sys.Process } {
+    t.up = false
+    if (try t.keeper.pop_linear()) is .Ok(k) {
+        let child = move k
+        child.close_stdin()
+        let _ = child.wait_within(1_000_000_000) ?? .None
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+priv fn Tunnel.close(move t: Tunnel) needs { std.sys.Net, std.sys.Process } {
+    let own = move t
+    own.let_go()
+    let Tunnel { listener, keeper, .. } = move own
+    if move listener is .Some(l) { std.sys.Net.close_quiet(move l) }
+    keeper.drain_with { move k => std.sys.IoChild.abort(move k) }
+}
+
+/// `Some` once the child has ended, with its code if it had one.
+priv fn has_left(mut child: std.sys.IoChild) -> Option<Option<u8>> {
+    match child.try_wait() ?? .None {
+        .Some(.Code { code }) => .Some(.Some(code)),
+        .Some(_) => .Some(.None),
+        .None => .None,
+    }
+}
+
+/// Waits up to `ms` for something to read, a connection or the end of `fd`.
+priv fn has_input(fd: std.os.Fd, ms: u64) -> bool needs { std.sys.Poll } {
+    let p = std.sys.Poll.open() ?? return false
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) ?? return false
+    (std.sys.Poll.wait(mut p, mut events, .Some(ms * 1_000_000)) ?? 0) > 0
+}
+
+/// The server's next connection. Through `adb forward`, adb accepts before the server listens, so the first
+/// one only counts once the server has sent a byte on it.
+priv fn Tunnel.next_peer(t: Tunnel, first: bool, mut child: std.sys.IoChild) -> std.os.Fd needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { Setback } {
+    let b = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + PATIENCE_NS
+    while std.sys.Clock.now() < end && !is_cancelled() {
+        if t.listener is .Some(l) {
+            if has_input(l, 50) && (try std.sys.Net.accept(l)) is .Ok(fd) { return fd }
+        } else {
+            let made = try std.sys.Net.connect(std.sys.SocketAddr.localhost(t.port), .None)
+            if move made is .Ok(fd) {
+                if !first || (veincast.link.read_exact(fd, mut b, 1) ?? false) { return fd }
+                std.sys.Net.close_quiet(move fd)
+            }
+            let _ = try std.tasks.sleep(std.time.millis(10))
+        }
+        if has_left(mut child) is .Some(code) { fail .Ended { code } }
+    }
+    fail .Broken { what: "the server did not connect" }
+}
+
+/// Whether the window was closed meanwhile.
+priv fn is_cancelled() -> bool needs { std.tasks.Tasks } { (try std.tasks.sleep(std.time.millis(0))).is_err() }

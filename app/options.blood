@@ -1,0 +1,83 @@
+namespace veincast
+
+@derive(cli.Command)
+@cli.Command(name: "veincast", version: "0.1.0", about: "Shows and controls an Android device over adb. An unofficial port of scrcpy to Blood.")
+pub struct Options {
+    @cli.Command(short: "s", section: "Device", last_wins: true, env: "ANDROID_SERIAL", value_name: "SERIAL", help: "The device to use, if there are several")
+    pub serial: Option<str>,
+    @cli.Command(section: "Device", help: "Use adb forward instead of adb reverse")
+    pub force_adb_forward: bool,
+    @cli.Command(section: "Device", last_wins: true, default_missing: "auto", value_name: "[+]IP[:PORT]", help: "Connect over the network, such as Wi-Fi or Tailscale (default port: 5555; + reconnects). Without an address, move the device on the cable to Wi-Fi")
+    pub tcpip: Option<str>,
+
+    @cli.Command(short: "m", section: "Video", last_wins: true, value_name: "PIXELS", help: "Limit the width and height of the video")
+    pub max_size: Option<u64>,
+    @cli.Command(short: "b", section: "Video", last_wins: true, value_name: "RATE", help: "Bits per second, such as 8M or 500K (default: 8M)")
+    pub video_bit_rate: Option<str>,
+    @cli.Command(section: "Video", last_wins: true, value_name: "N", help: "Limit the frame rate")
+    pub max_fps: Option<str>,
+    @cli.Command(section: "Video", last_wins: true, value_name: "NAME", help: "The encoder of the device to use")
+    pub video_encoder: Option<str>,
+    @cli.Command(section: "Video", last_wins: true, value_name: "KEY[:TYPE]=VALUE,...", help: "Settings for the encoder of the device, on top of ours")
+    pub video_codec_options: Option<str>,
+    @cli.Command(section: "Video", help: "Do not ask the encoder of the device to hurry. The picture comes later")
+    pub power_saving: bool,
+    @cli.Command(section: "Video", help: "Decode without the graphics card")
+    pub software_decoder: bool,
+    @cli.Command(section: "Video", last_wins: true, value_name: "W:H:X:Y", help: "Only show this part of the device's screen")
+    pub crop: Option<str>,
+    @cli.Command(section: "Video", last_wins: true, value_name: "ID", help: "The display to show")
+    pub display_id: Option<u64>,
+    @cli.Command(section: "Video", last_wins: true, value_name: "WxH/DPI", help: "Show a new virtual display instead of the device's own")
+    pub new_display: Option<str>,
+    @cli.Command(section: "Video", help: "Play the sound only, without a window")
+    pub no_video: bool,
+    @cli.Command(section: "Video", help: "Print the frame rate and latency every second")
+    pub print_fps: bool,
+
+    @cli.Command(section: "Audio", help: "Leave the sound on the device")
+    pub no_audio: bool,
+    @cli.Command(section: "Audio", last_wins: true, value_name: "NAME", help: "What to capture: output, playback, mic and others of scrcpy (default: output)")
+    pub audio_source: Option<str>,
+    @cli.Command(section: "Audio", help: "Play the sound on the device too (Android 13, playback source)")
+    pub audio_dup: bool,
+    @cli.Command(section: "Audio", last_wins: true, default: "50", value_name: "MS", help: "How much sound to keep in reserve (default: 50)")
+    pub audio_buffer: u64,
+
+    @cli.Command(short: "n", section: "Control", help: "Only watch: send no input")
+    pub no_control: bool,
+    @cli.Command(section: "Control", last_wins: true, value_name: "PACKAGE", help: "Start this app")
+    pub start_app: Option<str>,
+    @cli.Command(section: "Control", help: "Do not share the clipboard")
+    pub no_clipboard_autosync: bool,
+    @cli.Command(short: "S", section: "Control", help: "Turn the screen of the device off")
+    pub turn_screen_off: bool,
+    @cli.Command(short: "w", section: "Control", help: "Keep the device awake while it is plugged in")
+    pub stay_awake: bool,
+    @cli.Command(section: "Control", help: "Keep the device awake on battery too, as if somebody used it")
+    pub keep_active: bool,
+    @cli.Command(short: "t", section: "Control", help: "Show touches on the device")
+    pub show_touches: bool,
+    @cli.Command(section: "Control", help: "Turn the screen of the device off at the end")
+    pub power_off_on_close: bool,
+
+    @cli.Command(short: "f", section: "Window", help: "Start in fullscreen")
+    pub fullscreen: bool,
+    @cli.Command(section: "Window", help: "Keep the window above others")
+    pub always_on_top: bool,
+    @cli.Command(section: "Window", help: "Do not cut off the black bars around a picture that lies down")
+    pub keep_bars: bool,
+    @cli.Command(section: "Window", last_wins: true, value_name: "TEXT", help: "The window title (default: the device model)")
+    pub window_title: Option<str>,
+}
+
+/// `8M` as 8000000.
+pub fn parse_rate(s: str) -> Option<u64> {
+    let n = s.len()
+    if n == 0 { return .None }
+    let scale: u64 = match s.byte(n - 1) { 75 | 107 => 1000, 77 | 109 => 1000000, _ => 1 }
+    let digits = if scale == 1 { s[..] } else { s[..n - 1] }
+    let v = std.num.parse_u64(digits) ?? return .None
+    if v == 0 || v > 0x7fff_ffff / scale { return .None }
+    .Some(v * scale)
+}

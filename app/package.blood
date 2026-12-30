@@ -1,0 +1,12 @@
+Package {
+    name: "veincast"
+    version: "0.1.0"
+    entry: "veincast.main"
+    deps: [
+        Dep { name: "sdl", allow_ffi: true }
+        Dep { name: "gpu", allow_ffi: true }
+        Dep { name: "transfuse" }
+    ]
+    // `gpu.Vk` calls functions by address, which takes `std.Unsafe` in `main`.
+    ffi: .Some { value: Ffi { symbols: ["@indirect"], common: Link {} } }
+}

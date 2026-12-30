@@ -1,0 +1,104 @@
+/// The sockets to the server and what comes in on them.
+namespace veincast.link
+
+/// Appends exactly `n` bytes of `fd` to `into`. False if the peer closed first.
+pub fn read_exact(fd: std.os.Fd, mut into: std.bytes.Bytes, n: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let end = into.len() + n
+    while into.len() < end {
+        if std.sys.Net.recv_upto(fd, mut into, end - into.len())? == 0 { return false }
+    }
+    true
+}
+
+pub enum Packet {
+    /// The size of the frames that follow.
+    Session { width: u32, height: u32 },
+    Media { config: bool, key: bool, pts: u64 },
+    End,
+}
+
+priv const CONFIG: u64 = 1 << 62
+priv const KEY: u64 = 1 << 61
+priv const MOST_BYTES: u32 = 64 << 20
+
+pub struct BadStream { pub what: str }
+
+/// Reads a packet of a video or audio stream, and its data into `data`. A cancelled read still takes what
+/// comes within 20 ms, so a steady stream would never end by itself: that is what `over` is for.
+pub fn read_packet(fd: std.os.Fd, mut data: std.bytes.Bytes, over: std.sync.Atomic<bool>) -> Packet needs { std.sys.Net } fails { std.sys.IoError, BadStream } {
+    data.clear()
+    if over.load(.Relaxed) { return .End }
+    if !read_exact(fd, mut data, 12)? { return .End }
+    let flags = std.bytes.load_u64_be(data, 0)
+    let last = std.bytes.load_u32_be(data, 8)
+    if flags >> 63 == 1 { return .Session { width: (flags & 0xffff_ffff).to_u32(), height: last } }
+    if last == 0 || last > MOST_BYTES { fail BadStream { what: "packet of $last bytes" } }
+    data.clear()
+    if !read_exact(fd, mut data, last.to_u64())? { return .End }
+    .Media { config: flags & CONFIG != 0, key: flags & KEY != 0, pts: flags & (KEY - 1) }
+}
+
+/// The four letters before a stream, or `None` if the device left the stream out.
+pub fn read_codec(fd: std.os.Fd) -> Option<u32> needs { std.sys.Net } fails { std.sys.IoError, BadStream } {
+    let b = std.bytes.Bytes.new()
+    if !read_exact(fd, mut b, 4)? { return .None }
+    let id = std.bytes.load_u32_be(b, 0)
+    if id == 1 { fail BadStream { what: "the device could not configure the stream" } }
+    if id == 0 { .None } else { .Some(id) }
+}
+
+/// Sends what the user does until `outbox` is closed. All that waited for a slow network goes at once,
+/// without the moves that a later one of the same pointer replaced.
+pub fn send_all(fd: Option<std.os.Fd>, outbox: std.sync.Channel<std.bytes.Bytes>) needs { std.sys.Net } {
+    let .Some(to) = fd else { return }
+    let batch = std.bytes.Bytes.new()
+    try {
+        loop {
+            let b = outbox.recv()?
+            batch.clear()
+            while outbox.try_recv() is .Ok(next) {
+                if !veincast.control.replaces(next, b) { batch.push_bytes(b) }
+                b = next
+            }
+            batch.push_bytes(b)
+            std.sys.Net.send(to, batch)?
+        }
+    } catch {
+        std.sync.ChannelClosed { .. } => {},
+        std.sys.IoError { .. } => std.sync.Channel.close(outbox),
+    }
+}
+
+/// Texts copied on the device, for the main thread to put on the clipboard.
+pub fn receive(fd: Option<std.os.Fd>, copied: std.sync.Mutex<Option<str>>) needs { std.sys.Net, sdl.Sdl } {
+    let .Some(from) = fd else { return }
+    let _ = try receive_from(from, copied)
+}
+
+priv fn receive_from(fd: std.os.Fd, copied: std.sync.Mutex<Option<str>>) needs { std.sys.Net, sdl.Sdl } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    loop {
+        b.clear()
+        if !read_exact(fd, mut b, 1)? { return }
+        let kind = b.view_of()[0]
+        b.clear()
+        match kind {
+            0 => {
+                if !read_exact(fd, mut b, 4)? { return }
+                let n = std.bytes.load_u32_be(b, 0).to_u64()
+                b.clear()
+                if !read_exact(fd, mut b, n)? { return }
+                let text = b.to_str() ?? ""
+                copied.with { mut c => c = .Some(text.clone()) }
+                veincast.notify(veincast.COPIED)
+            },
+            1 => if !read_exact(fd, mut b, 8)? { return },
+            2 => {
+                if !read_exact(fd, mut b, 4)? { return }
+                let n = std.bytes.load_u16_be(b, 2).to_u64()
+                if !read_exact(fd, mut b, n)? { return }
+            },
+            _ => { return },
+        }
+    }
+}

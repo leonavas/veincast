@@ -1,0 +1,97 @@
+/// Decodes an H.264 file whose access units start with a delimiter, as the client does live, and
+/// prints how long the pictures took. Writes them as I420 if there is a second file name. With
+/// `--fps N` the units come at that rate instead of one right after the other, and with `--gpu` the
+/// graphics card decodes them.
+namespace decode
+
+fn next_unit(data: [u8], from: u64) -> u64 {
+    let at = from
+    while at + 5 <= data.len() {
+        if data[at] == 0 && data[at + 1] == 0 && data[at + 2] == 0 && data[at + 3] == 1 && (data[at + 4] & 31) == 9 { return at }
+        at += 1
+    }
+    data.len()
+}
+
+struct Options { files: Vec<str>, every: u64 = 0, gpu: bool = false }
+
+fn Options.read(args: [str]) -> Options {
+    let o = Options { files: [] }
+    let i = 0u64
+    while i < args.len() {
+        if args[i] == "--gpu" { o.gpu = true }
+        else if args[i] == "--fps" && i + 1 < args.len() {
+            i += 1
+            o.every = 1_000_000_000 / std.num.max(std.num.parse_u64(args[i]) ?? 60, 1)
+        } else { o.files.push(args[i].clone()) }
+        i += 1
+    }
+    o
+}
+
+/// One of the two is there.
+struct Decoder { blood: Vec<transfuse.h264.Live>, card: Vec<gpu.Live>, reader: Vec<gpu.Reader> }
+
+/// Decodes `unit`. With `keep`, `out` gets the picture.
+fn Decoder.push(mut d: Decoder, unit: [u8], keep: bool, mut out: std.bytes.Bytes) needs { std.tasks.Tasks, gpu.Vk } fails { transfuse.media.Error } {
+    out.clear()
+    if d.card.is_empty() { return d.blood[0].push(unit) { p, _ => p.write_raw(mut out) }? }
+    let got: Option<gpu.Picture> = .None
+    d.card[0].push(unit) { p, _ => got = .Some(p) }?
+    if got is .Some(p) {
+        if keep && !d.reader[0].write_raw(p, mut out) { fail .Unsupported { what: "the card did not return a picture" } }
+        d.card[0].give_back(p)
+    }
+}
+
+fn run(o: Options) needs { std.sys.Host, std.tasks.Tasks, gpu.Vk } fails { std.sys.IoError, transfuse.media.Error, gpu.Unavailable } {
+    let data = std.sys.Fs.read(o.files[0])?
+    let keep = o.files.len() > 1
+    let decoder = Decoder { blood: [], card: [], reader: [] }
+    let device: Option<gpu.Device> = .None
+    if o.gpu {
+        let opened = gpu.Device.open()?
+        decoder.card.push(gpu.Live.new(opened)?)
+        decoder.reader.push(gpu.Reader.new(opened)?)
+        device = .Some(opened)
+    } else { decoder.blood.push(transfuse.h264.Live.new()) }
+    let raw = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let times: Vec<u64> = []
+    let at = next_unit(data, 0)
+    let due = std.perf.now_ns()
+    while at < data.len() {
+        if o.every != 0 {
+            due += o.every
+            let now = std.perf.now_ns()
+            if due > now { std.time.sleep(std.time.nanos(due - now)) }
+        }
+        let end = next_unit(data, at + 5)
+        let start = std.perf.now_ns()
+        decoder.push(data[at..end], keep, mut raw)?
+        times.push(std.perf.now_ns() - start)
+        if keep { out.push_bytes(raw) }
+        at = end
+    }
+    for live in move decoder.card { gpu.Live.close(move live) }
+    for reader in move decoder.reader { gpu.Reader.close(move reader) }
+    if device is .Some(opened) { opened.close() }
+    if keep { std.sys.Fs.write(o.files[1], out.into_vec())? }
+    times.sort()
+    let n = times.len()
+    if n == 0 { std.sys.Stdio.eprintln("no access unit with a delimiter"); return }
+    let sum = times.fold(0u64) { a, b => a + b }
+    std.sys.Stdio.eprintln("$n pictures: mean ${sum / n / 1000} us, median ${times[n / 2] / 1000} us, p95 ${times[n * 95 / 100] / 1000} us, p99 ${times[n * 99 / 100] / 1000} us, max ${times[n - 1] / 1000} us")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Unsafe } {
+        provide { gpu.Vk } {
+            try { run(Options.read(std.os.args()))?; 0 } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("decode: cannot read or write a file"); 1 },
+                gpu.Unavailable { what } => { std.sys.Stdio.eprintln("decode: $what"); 1 },
+                transfuse.media.Error.Malformed { what } | transfuse.media.Error.Truncated { what } | transfuse.media.Error.Unsupported { what } => { std.sys.Stdio.eprintln("decode: $what"); 1 },
+            }
+        }
+    }
+}

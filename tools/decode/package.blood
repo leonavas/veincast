@@ -1,0 +1,9 @@
+Package {
+    name: "decode"
+    entry: "decode.main"
+    deps: [
+        Dep { name: "gpu", allow_ffi: true }
+        Dep { name: "transfuse" }
+    ]
+    ffi: .Some { value: Ffi { symbols: ["@indirect"], common: Link {} } }
+}

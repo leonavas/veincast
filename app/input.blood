@@ -1,0 +1,262 @@
+/// Turns what the user does in the window into messages, with the shortcuts of scrcpy.
+namespace veincast.input
+
+pub struct Input {
+    /// `AMOTION_EVENT_BUTTON_*` held down in the picture.
+    buttons: u32 = 0
+    /// A second finger mirrors the mouse, for pinching and tilting.
+    pinching: bool = false
+    flip_x: bool = false
+    flip_y: bool = false
+    repeats: u32 = 0
+    last_key: u32 = 0
+    /// How many times in a row a shortcut was pressed.
+    presses: u32 = 0
+    pub paused: bool = false
+    /// Only watching: nothing goes to the device.
+    pub locked: bool = false
+    /// What is down on the device, to let go of it.
+    fingers: Vec<(u64, veincast.control.Spot)> = []
+    keys: Vec<u32> = []
+}
+
+/// What the main loop does after an event.
+pub enum Next { Nothing, Redraw, ToggleBars, Quit }
+
+pub struct Context { pub control: bool, pub share_clipboard: bool }
+
+/// The only way out to the device. It keeps count of what is down, and an end without a start stays here.
+priv fn Input.send(mut i: Input, out: std.sync.Channel<std.bytes.Bytes>, m: veincast.control.Message) {
+    if i.locked { return }
+    match m {
+        .Touch { action, pointer, at, buttons, .. } => {
+            let down = i.fingers.find_index({ f => f.0 == pointer })
+            if action == veincast.control.ACTION_UP && down is .None { return }
+            // A mouse is down until its last button goes up.
+            if action == veincast.control.ACTION_UP && buttons == 0 { if down is .Some(n) { let _ = try i.fingers.remove(n) } }
+            else if down is .Some(n) { i.fingers[n] = (pointer, at) }
+            else if action == veincast.control.ACTION_DOWN { i.fingers.push((pointer, at)) }
+        },
+        .Key { action, code, .. } => if !i.track(action, code) { return },
+        .BackOrScreenOn { action } => if !i.track(action, veincast.keys.BACK) { return },
+        _ => {},
+    }
+    if out.try_send(m.encode()) is .Err(_) {}
+}
+
+/// False for a key that goes up without being down.
+priv fn Input.track(mut i: Input, action: u8, code: u32) -> bool {
+    let down = i.keys.find_index({ k => k == code })
+    if action == veincast.control.ACTION_UP {
+        let .Some(n) = down else { return false }
+        let _ = try i.keys.remove(n)
+    } else if down is .None { i.keys.push(code) }
+    true
+}
+
+/// Lifts every finger and key that is down on the device.
+priv fn Input.release(mut i: Input, out: std.sync.Channel<std.bytes.Bytes>) {
+    let mouse = i.pointer()
+    for (pointer, at) in i.fingers.clone() {
+        if pointer != mouse || i.buttons == 0 {
+            i.send(out, .Touch { action: veincast.control.ACTION_UP, pointer, at, pressure: 0.0, button: 0, buttons: 0 })
+            continue
+        }
+        for bit in [1u32, 2, 4, 8, 16] {
+            if i.buttons & bit == 0 { continue }
+            i.buttons &= 31 - bit
+            i.send(out, .Touch { action: veincast.control.ACTION_UP, pointer, at, pressure: 0.0, button: bit, buttons: i.buttons })
+        }
+    }
+    for code in i.keys.clone() { i.press(out, code, false) }
+    i.buttons = 0
+    i.pinching = false
+}
+
+pub fn Input.toggle_lock(mut i: Input, c: Context, out: std.sync.Channel<std.bytes.Bytes>) {
+    if !c.control { return }
+    if !i.locked { i.release(out) }
+    i.locked = !i.locked
+}
+
+pub fn Input.handle(mut i: Input, e: sdl.Event, mut s: veincast.screen.Screen, c: Context, out: std.sync.Channel<std.bytes.Bytes>) -> Next needs { sdl.Sdl } {
+    let kind = e.kind()
+    if kind == sdl.KEY_DOWN || kind == sdl.KEY_UP { return i.key(e, mut s, c, out) }
+    if !c.control { return .Nothing }
+    if kind == sdl.MOUSE_DOWN || kind == sdl.MOUSE_UP { i.click(e, mut s, out); return .Nothing }
+    if i.paused { return .Nothing }
+    match kind {
+        sdl.TEXT_INPUT => i.text(sdl.text_at(e.u64_at(24)), out),
+        sdl.MOUSE_MOTION => i.motion(e, s, out),
+        sdl.MOUSE_WHEEL => {
+            let (at, _) = s.spot(e.f32_at(36), e.f32_at(40))
+            i.send(out, .Scroll { at, x: e.f32_at(24), y: e.f32_at(28), buttons: i.buttons })
+        },
+        sdl.FINGER_DOWN | sdl.FINGER_UP | sdl.FINGER_MOTION | sdl.FINGER_CANCELED => i.finger(kind, e, s, out),
+        _ => {},
+    }
+    .Nothing
+}
+
+priv fn Input.press(mut i: Input, out: std.sync.Channel<std.bytes.Bytes>, code: u32, down: bool) { i.send(out, .Key { action: action_of(down), code, repeat: 0, meta: 0 }) }
+priv fn action_of(down: bool) -> u8 { if down { veincast.control.ACTION_DOWN } else { veincast.control.ACTION_UP } }
+
+priv fn Input.key(mut i: Input, e: sdl.Event, mut s: veincast.screen.Screen, c: Context, out: std.sync.Channel<std.bytes.Bytes>) -> Next needs { sdl.Sdl } {
+    let down = e.kind() == sdl.KEY_DOWN
+    let key = e.u32_at(28)
+    let mods = e.u16_at(32).to_u32()
+    let repeat = e.bytes[37] != 0
+    if down && !repeat {
+        i.presses = if key == i.last_key { i.presses + 1 } else { 0 }
+        i.last_key = key
+    }
+    if key == veincast.keys.K_F11 {
+        if down && !repeat { s.toggle_fullscreen() }
+        return .Nothing
+    }
+    if mods & veincast.keys.SHORTCUT != 0 || veincast.keys.is_shortcut_key(key) { return i.shortcut(key, mods & veincast.keys.SHIFT != 0, down, repeat, mut s, c, out) }
+    if !c.control || i.paused { return .Nothing }
+
+    let ctrl = mods & veincast.keys.CTRL != 0
+    // The device's own paste takes the text from its clipboard, so that has to have ours first.
+    if c.share_clipboard && ctrl && key == 118 && down && !repeat && mods & veincast.keys.SHIFT == 0 { i.send(out, .SetClipboard { text: sdl.clipboard_text(), paste: false }) }
+    i.repeats = if repeat { i.repeats + 1 } else { 0 }
+    if veincast.keys.android_code(key, mods) is .Some(code) { i.send(out, .Key { action: action_of(down), code, repeat: i.repeats, meta: veincast.keys.meta(mods) }) }
+    .Nothing
+}
+
+priv fn Input.shortcut(mut i: Input, key: u32, shift: bool, down: bool, repeat: bool, mut s: veincast.screen.Screen, c: Context, out: std.sync.Channel<std.bytes.Bytes>) -> Next needs { sdl.Sdl } {
+    let once = down && !repeat
+    // Letters by their code: the match has no character patterns.
+    let letter = if key >= 97 && key <= 122 { key - 97 } else { 99 }
+    match letter {
+        25 => {
+            if once {
+                if !i.paused { i.release(out) }
+                i.paused = !shift
+            }
+            return .Redraw
+        },
+        11 => { if once && !shift { i.toggle_lock(c, out) }; return .Redraw },
+        4 => { return if once && !shift { .ToggleBars } else { .Nothing } },
+        5 => { if once && !shift { s.toggle_fullscreen() }; return .Redraw },
+        22 => { if once && !shift { s.fit() }; return .Redraw },
+        6 => { if once && !shift { s.resize_to_video() }; return .Redraw },
+        16 => { return if down { .Quit } else { .Nothing } },
+        _ => {},
+    }
+    if key == veincast.keys.K_LEFT || key == veincast.keys.K_RIGHT {
+        if once { s.turn(if key == veincast.keys.K_LEFT { 3 } else { 1 }) }
+        return .Redraw
+    }
+    if !c.control || i.paused { return .Nothing }
+    if key == veincast.keys.K_UP || key == veincast.keys.K_DOWN {
+        if !shift { i.press(out, if key == veincast.keys.K_UP { veincast.keys.VOLUME_UP } else { veincast.keys.VOLUME_DOWN }, down) }
+        return .Nothing
+    }
+    if repeat { return .Nothing }
+    if shift {
+        if !down { return .Nothing }
+        match letter {
+            14 => i.send(out, .DisplayPower { on: true }),
+            21 => i.paste_as_text(out),
+            13 => i.send(out, .CollapsePanels),
+            17 => i.send(out, .ResetVideo),
+            _ => {},
+        }
+        return .Nothing
+    }
+    match letter {
+        7 => i.press(out, veincast.keys.HOME, down),
+        1 => i.press(out, veincast.keys.BACK, down),
+        18 => i.press(out, veincast.keys.APP_SWITCH, down),
+        12 => i.press(out, veincast.keys.MENU, down),
+        15 => i.press(out, veincast.keys.POWER, down),
+        14 if down => i.send(out, .DisplayPower { on: false }),
+        2 if down => i.send(out, .GetClipboard { copying: .Copy }),
+        23 if down => i.send(out, .GetClipboard { copying: .Cut }),
+        21 if down => i.send(out, .SetClipboard { text: sdl.clipboard_text(), paste: true }),
+        13 if down => i.send(out, if i.presses == 0 { veincast.control.Message.ExpandNotifications } else { veincast.control.Message.ExpandSettings }),
+        17 if down => i.send(out, .Rotate),
+        _ => if key == veincast.keys.K_BACKSPACE { i.press(out, veincast.keys.BACK, down) },
+    }
+    .Nothing
+}
+
+priv fn Input.paste_as_text(mut i: Input, out: std.sync.Channel<std.bytes.Bytes>) needs { sdl.Sdl } {
+    let text = sdl.clipboard_text()
+    if !text.is_empty() { i.send(out, .Text { text }) }
+}
+
+/// Single letters and spaces already went as keys.
+priv fn Input.text(mut i: Input, text: str, out: std.sync.Channel<std.bytes.Bytes>) needs { sdl.Sdl } {
+    if text.is_empty() || sdl.Sdl.mod_state().to_u32() & veincast.keys.SHORTCUT != 0 { return }
+    let c = text.byte(0)
+    if text.len() == 1 && (c == 32 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { return }
+    i.send(out, .Text { text: text.clone() })
+}
+
+priv fn Input.pointer(i: Input) -> u64 { if i.pinching { veincast.control.POINTER_FINGER } else { veincast.control.POINTER_MOUSE } }
+
+priv fn Input.mirrored(i: Input, at: veincast.control.Spot) -> veincast.control.Spot {
+    veincast.control.Spot { x: if i.flip_x { at.w.to_i32() - at.x } else { at.x }, y: if i.flip_y { at.h.to_i32() - at.y } else { at.y }, ..at }
+}
+
+priv fn Input.motion(mut i: Input, e: sdl.Event, s: veincast.screen.Screen, out: std.sync.Channel<std.bytes.Bytes>) needs { sdl.Sdl } {
+    if e.u32_at(20) == sdl.TOUCH_MOUSE { return }
+    let (at, _) = s.spot(e.f32_at(28), e.f32_at(32))
+    let action = if i.buttons != 0 { veincast.control.ACTION_MOVE } else { veincast.control.ACTION_HOVER }
+    i.send(out, .Touch { action, pointer: i.pointer(), at, pressure: 1.0, button: 0, buttons: i.buttons })
+    if i.pinching { i.send(out, .Touch { action: veincast.control.ACTION_MOVE, pointer: veincast.control.POINTER_VIRTUAL, at: i.mirrored(at), pressure: 1.0, button: 0, buttons: 0 }) }
+}
+
+priv fn Input.click(mut i: Input, e: sdl.Event, mut s: veincast.screen.Screen, out: std.sync.Channel<std.bytes.Bytes>) needs { sdl.Sdl } {
+    if e.u32_at(20) == sdl.TOUCH_MOUSE { return }
+    let down = e.kind() == sdl.MOUSE_DOWN
+    // Left, middle, right, back, forward are 1 to 5 for SDL.
+    let which = e.bytes[24]
+    let bit: u32 = match which { 1 => 1, 2 => 4, 3 => 2, 4 => 8, 5 => 16, _ => { return } }
+    let held = i.buttons & bit != 0
+    if !down { i.buttons &= 31 - bit }
+    if i.paused { return }
+    let mods = sdl.Sdl.mod_state().to_u32()
+    let ctrl = mods & veincast.keys.CTRL != 0
+    let shift = mods & veincast.keys.SHIFT != 0
+    // With Shift, or if it went down with Shift, every button is a click on the device.
+    if which != 1 && !(if down { shift } else { held }) {
+        match which {
+            2 => i.press(out, veincast.keys.HOME, down),
+            3 => i.send(out, .BackOrScreenOn { action: action_of(down) }),
+            4 => i.press(out, veincast.keys.APP_SWITCH, down),
+            _ => if down { i.send(out, if e.bytes[26] < 2 { veincast.control.Message.ExpandNotifications } else { veincast.control.Message.ExpandSettings }) },
+        }
+        return
+    }
+    let (at, inside) = s.spot(e.f32_at(28), e.f32_at(32))
+    if !inside && which == 1 && e.bytes[26] == 2 {
+        if down { s.fit() }
+        return
+    }
+    if down { i.buttons |= bit }
+    let starts = which == 1 && down && !i.pinching && (ctrl || shift)
+    let ends = which == 1 && !down && i.pinching
+    let pointer = if starts { veincast.control.POINTER_FINGER } else { i.pointer() }
+    let pressure: f32 = if down { 1.0 } else { 0.0 }
+    i.send(out, .Touch { action: action_of(down), pointer, at, pressure, button: bit, buttons: i.buttons })
+    if !starts && !ends { return }
+    if starts {
+        i.flip_x = ctrl != shift
+        i.flip_y = ctrl
+    }
+    i.send(out, .Touch { action: action_of(down), pointer: veincast.control.POINTER_VIRTUAL, at: i.mirrored(at), pressure, button: 0, buttons: 0 })
+    i.pinching = starts
+}
+
+/// Touch screens report places as fractions of the window.
+priv fn Input.finger(mut i: Input, kind: u32, e: sdl.Event, s: veincast.screen.Screen, out: std.sync.Channel<std.bytes.Bytes>) needs { sdl.Sdl } {
+    let (w, h) = (0i32, 0i32)
+    let _ = sdl.Sdl.window_size(s.window, mut w, mut h)
+    let (at, _) = s.spot(e.f32_at(32) * w.to_f32(), e.f32_at(36) * h.to_f32())
+    let action = match kind { sdl.FINGER_DOWN => veincast.control.ACTION_DOWN, sdl.FINGER_MOTION => veincast.control.ACTION_MOVE, _ => veincast.control.ACTION_UP }
+    i.send(out, .Touch { action, pointer: e.u64_at(24), at, pressure: if action == veincast.control.ACTION_UP { 0.0 } else { e.f32_at(48) }, button: 0, buttons: 0 })
+}
