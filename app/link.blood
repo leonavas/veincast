@@ -48,7 +48,8 @@ pub fn read_codec(fd: std.os.Fd) -> Option<u32> needs { std.sys.Net } fails { st
 }
 
 /// Sends what the user does until `outbox` is closed. All that waited for a slow network goes at once,
-/// without the moves that a later one of the same pointer replaced.
+/// without the moves that a later one of the same pointer replaced. If the server is gone, the rest is dropped:
+/// `outbox` stays open for the next try with another encoder.
 pub fn send_all(fd: Option<std.os.Fd>, outbox: std.sync.Channel<std.bytes.Bytes>) needs { std.sys.Net } {
     let .Some(to) = fd else { return }
     let batch = std.bytes.Bytes.new()
@@ -65,7 +66,7 @@ pub fn send_all(fd: Option<std.os.Fd>, outbox: std.sync.Channel<std.bytes.Bytes>
         }
     } catch {
         std.sync.ChannelClosed { .. } => {},
-        std.sys.IoError { .. } => std.sync.Channel.close(outbox),
+        std.sys.IoError { .. } => while (try outbox.recv()) is .Ok(_) {},
     }
 }
 
