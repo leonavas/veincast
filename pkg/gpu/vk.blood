@@ -1,0 +1,473 @@
+/// The part of Vulkan the decoder uses. Nothing links to it: `Device.open` looks for the library when the
+/// program runs. Handles and pointers are plain addresses, 0 for NULL.
+namespace gpu
+
+pub shareable extern service Vk {
+    priv fn library(@ptr name: [u8], flags: i32) -> u64 = "dlopen"
+    priv fn symbol(library: u64, @ptr name: [u8]) -> u64 = "dlsym"
+    priv fn allocate(count: u64, size: u64) -> u64 = "calloc"
+    priv fn release(at: u64) = "free"
+    priv fn write(to: u64, @ptr from: [u8], size: u64) -> u64 = "memcpy"
+    priv fn read(@ptr mut to: [u8], from: u64, size: u64) -> u64 = "memcpy"
+
+    // One for each shape a function of Vulkan can have. `f` is its address, from `Calls`.
+    @indirect priv fn address(f: u64, owner: u64, @ptr name: [u8]) -> u64
+    @indirect priv fn start(f: u64, info: u64, allocator: u64, mut made: u64) -> i32
+    @indirect priv fn stop(f: u64, object: u64, allocator: u64)
+    @indirect priv fn make(f: u64, owner: u64, info: u64, allocator: u64, mut made: u64) -> i32
+    @indirect priv fn drop(f: u64, owner: u64, object: u64, allocator: u64)
+    @indirect priv fn list(f: u64, owner: u64, mut count: u32, to: u64) -> i32
+    @indirect priv fn list_of(f: u64, owner: u64, object: u64, mut count: u32, to: u64) -> i32
+    @indirect priv fn fill_list(f: u64, owner: u64, mut count: u32, to: u64)
+    @indirect priv fn fill(f: u64, owner: u64, to: u64)
+    @indirect priv fn fill_of(f: u64, owner: u64, object: u64, to: u64)
+    @indirect priv fn ask(f: u64, owner: u64, about: u64, to: u64) -> i32
+    @indirect priv fn queue(f: u64, device: u64, family: u32, index: u32, mut found: u64)
+    @indirect priv fn bind(f: u64, device: u64, object: u64, memory: u64, offset: u64) -> i32
+    @indirect priv fn bind_all(f: u64, device: u64, object: u64, count: u32, infos: u64) -> i32
+    @indirect priv fn map(f: u64, device: u64, memory: u64, offset: u64, size: u64, flags: u32, mut at: u64) -> i32
+    @indirect priv fn commands(f: u64, device: u64, info: u64, mut made: u64) -> i32
+    @indirect priv fn begin(f: u64, commands: u64, info: u64) -> i32
+    @indirect priv fn finish(f: u64, object: u64) -> i32
+    @indirect priv fn record(f: u64, commands: u64, info: u64)
+    @indirect priv fn copy(f: u64, commands: u64, from: u64, from_layout: u32, to: u64, to_layout: u32, count: u32, regions: u64)
+    @indirect priv fn copy_out(f: u64, commands: u64, from: u64, layout: u32, to: u64, count: u32, regions: u64)
+    @indirect priv fn reset_queries(f: u64, commands: u64, pool: u64, first: u32, count: u32)
+    @indirect priv fn begin_query(f: u64, commands: u64, pool: u64, query: u32, flags: u32)
+    @indirect priv fn end_query(f: u64, commands: u64, pool: u64, query: u32)
+    @indirect priv fn query_result(f: u64, device: u64, pool: u64, first: u32, count: u32, size: u64, mut result: i32, stride: u64, flags: u32) -> i32
+    @indirect priv fn submit(f: u64, queue: u64, count: u32, infos: u64, fence: u64) -> i32
+    @indirect priv fn wait(f: u64, device: u64, count: u32, fences: u64, all: u32, timeout: u64) -> i32
+    @indirect priv fn reset(f: u64, device: u64, count: u32, fences: u64) -> i32
+}
+
+/// Why the graphics card can't be used. The decoder in `transfuse` can.
+pub struct Unavailable { pub what: str }
+
+priv fn check(result: i32, what: str) fails { Unavailable } {
+    if result < 0 { fail Unavailable { what: "Vulkan: $what failed ($result)" } }
+}
+
+fn c_text(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1)
+    b.push_str(s)
+    b.push_byte(0)
+    b.into_vec()
+}
+
+/// Memory outside Blood that Vulkan reads structures from. They are built in `bytes`, each member at its
+/// place in C, and `send` copies them over: every address is known before.
+struct Block { base: u64, size: u64, bytes: std.bytes.Bytes }
+
+fn Block.new(size: u64) -> Block needs { Vk } { Block { base: Vk.allocate(1, size), size, bytes: std.bytes.Bytes.with_capacity(size) } }
+
+/// Starts over. What was sent may go away.
+fn Block.clear(mut b: Block) { b.bytes.clear() }
+
+fn Block.send(b: Block) needs { Vk } {
+    assert b.bytes.len() <= b.size
+    let _ = Vk.write(b.base, b.bytes.view_of(), b.bytes.len())
+}
+
+priv fn Block.align(mut b: Block, to: u64) { while b.bytes.len() % to != 0 { b.bytes.push_byte(0) } }
+
+/// The address of the structure that comes next.
+fn Block.next(mut b: Block) -> u64 {
+    b.align(8)
+    b.base + b.bytes.len()
+}
+
+fn Block.u8(mut b: Block, v: u8) { b.bytes.push_byte(v) }
+fn Block.u16(mut b: Block, v: u16) { b.align(2); b.bytes.push_u16_le(v) }
+fn Block.u32(mut b: Block, v: u32) { b.align(4); b.bytes.push_u32_le(v) }
+fn Block.i32(mut b: Block, v: i32) { b.align(4); b.bytes.push_u32_le(v.to_u32()) }
+fn Block.u64(mut b: Block, v: u64) { b.align(8); b.bytes.push_u64_le(v) }
+fn Block.words(mut b: Block, all: [u32]) { for v in all { b.u32(v) } }
+
+/// Starts a structure with its `sType` and `pNext`, and returns its address.
+fn Block.tagged(mut b: Block, kind: u32, chain: u64) -> u64 {
+    let at = b.next()
+    b.u32(kind)
+    b.u64(chain)
+    at
+}
+
+/// Room for `n` bytes that Vulkan fills.
+fn Block.room(mut b: Block, n: u64) -> u64 {
+    let at = b.next()
+    b.bytes.resize(b.bytes.len() + n, 0)
+    at
+}
+
+/// An array of texts, by address.
+priv fn Block.texts(mut b: Block, all: [str]) -> u64 {
+    let places: Vec<u64> = []
+    for s in all {
+        places.push(b.next())
+        b.bytes.push_str(s)
+        b.u8(0)
+    }
+    let at = b.next()
+    for p in places { b.u64(p) }
+    at
+}
+
+fn read_bytes(at: u64, n: u64) -> Vec<u8> needs { Vk } {
+    let out: Vec<u8> = Vec.filled(n, 0u8)
+    let _ = Vk.read(mut out, at, n)
+    out
+}
+
+fn read_u32(at: u64) -> u32 needs { Vk } {
+    let b = [0u8; 4]
+    let _ = Vk.read(mut b, at, 4)
+    std.bytes.load_u32_le(b, 0)
+}
+
+/// Addresses of the functions of a device.
+@derive(Copy)
+struct Calls {
+    get_queue: u64, wait_idle: u64, destroy_device: u64
+    allocate: u64, free: u64, map: u64
+    create_buffer: u64, destroy_buffer: u64, buffer_needs: u64, bind_buffer: u64
+    create_image: u64, destroy_image: u64, image_needs: u64, bind_image: u64
+    create_view: u64, destroy_view: u64
+    create_fence: u64, destroy_fence: u64, wait_fences: u64, reset_fences: u64
+    create_queries: u64, destroy_queries: u64, query_results: u64
+    create_pool: u64, destroy_pool: u64, allocate_commands: u64, begin: u64, end: u64, submit: u64
+    barrier: u64, copy_image: u64, copy_out: u64, reset_queries: u64, begin_query: u64, end_query: u64
+    create_session: u64, destroy_session: u64, session_needs: u64, bind_session: u64
+    create_parameters: u64, destroy_parameters: u64
+    begin_coding: u64, control_coding: u64, decode: u64, end_coding: u64
+}
+
+/// A graphics card that decodes H.264 and also draws. Any thread may use it, but each queue belongs to one:
+/// the decoder's to `Live`, and the first one of `graphics` to whoever draws, and to `Reader`.
+@derive(Copy)
+pub struct Device {
+    pub instance: u64
+    pub physical: u64
+    pub handle: u64
+    /// The queue family that draws.
+    pub graphics: u32
+    decoding: u32
+    queue: u64
+    memory: [u32; 32]
+    calls: Calls
+    destroy_instance: u64
+    capabilities: u64
+}
+
+priv const API_1_3: u32 = 0x40_3000
+/// To show a picture in a window. Without them there is still decoding.
+priv const SURFACES: [str; 4] = ["VK_KHR_surface", "VK_KHR_wayland_surface", "VK_KHR_xlib_surface", "VK_KHR_xcb_surface"]
+/// SDL loads the functions for YUV pictures under their old names, which only the extensions give.
+priv const DRAWING: [str; 5] = [
+    "VK_KHR_swapchain", "VK_KHR_sampler_ycbcr_conversion", "VK_KHR_maintenance1", "VK_KHR_bind_memory2", "VK_KHR_get_memory_requirements2",
+]
+priv const DECODING: [str; 3] = ["VK_KHR_video_queue", "VK_KHR_video_decode_queue", "VK_KHR_video_decode_h264"]
+
+priv const QUEUE_GRAPHICS: u32 = 1
+priv const QUEUE_TRANSFER: u32 = 4
+priv const QUEUE_DECODE: u32 = 0x20
+const CODEC_H264: u32 = 1
+
+pub fn Device.open() -> Device needs { Vk } fails { Unavailable } {
+    // RTLD_NOW
+    let library = Vk.library(c_text("libvulkan.so.1"), 2)
+    if library == 0 { fail Unavailable { what: "libvulkan.so.1 is not installed" } }
+    let get = Vk.symbol(library, c_text("vkGetInstanceProcAddr"))
+    if get == 0 { fail Unavailable { what: "libvulkan.so.1 is not Vulkan" } }
+    let b = Block.new(1 << 20)
+    defer Vk.release(b.base)
+    let instance = create_instance(mut b, get)?
+    let destroy = Vk.address(get, instance, c_text("vkDestroyInstance"))
+    let made = try create_device(mut b, get, instance, destroy)
+    if made is .Err(_) { Vk.stop(destroy, instance, 0) }
+    made?
+}
+
+/// Waits for the card and closes it. Everything made with it has to be gone.
+pub fn Device.close(d: Device) needs { Vk } {
+    let _ = Vk.finish(d.calls.wait_idle, d.handle)
+    Vk.stop(d.calls.destroy_device, d.handle, 0)
+    Vk.stop(d.destroy_instance, d.instance, 0)
+}
+
+/// The names of the extensions in a list of `VkExtensionProperties`.
+priv fn names_at(at: u64, count: u32) -> Vec<str> needs { Vk } {
+    let all: Vec<str> = []
+    for i in 0..count.to_u64() {
+        let raw = read_bytes(at + i * 260, 256)
+        raw.truncate(raw.find_index({ x => x == 0 }) ?? 256)
+        all.push(std.text.from_utf8(raw) ?? "")
+    }
+    all
+}
+
+priv fn create_instance(mut b: Block, get: u64) -> u64 needs { Vk } fails { Unavailable } {
+    let count = 1000u32
+    let room = b.room(1000 * 260)
+    b.send()
+    check(Vk.list(Vk.address(get, 0, c_text("vkEnumerateInstanceExtensionProperties")), 0, mut count, room), "listing extensions")?
+    let there = names_at(room, count)
+    let wanted: Vec<str> = []
+    for s in SURFACES { if there.contains(s) { wanted.push(s.clone()) } }
+    b.clear()
+    let names = b.texts(wanted)
+    let app = b.tagged(0, 0)
+    b.u64(0); b.u32(0); b.u64(0); b.u32(0); b.u32(API_1_3)
+    let info = b.tagged(1, 0)
+    b.u32(0); b.u64(app); b.u32(0); b.u64(0); b.u32(wanted.len().to_u32()); b.u64(names)
+    b.send()
+    let instance = 0u64
+    check(Vk.start(Vk.address(get, 0, c_text("vkCreateInstance")), info, 0, mut instance), "creating an instance")?
+    instance
+}
+
+priv fn create_device(mut b: Block, get: u64, instance: u64, destroy: u64) -> Device needs { Vk } fails { Unavailable } {
+    let count = 16u32
+    b.clear()
+    let room = b.room(16 * 8)
+    b.send()
+    check(Vk.list(Vk.address(get, instance, c_text("vkEnumeratePhysicalDevices")), instance, mut count, room), "listing devices")?
+    let raw = read_bytes(room, count.to_u64() * 8)
+    for i in 0..count.to_u64() {
+        let physical = std.bytes.load_u64_le(raw, i * 8)
+        let .Some((graphics, decoding)) = find_queues(mut b, get, instance, physical) else { continue }
+        let handle = open_device(mut b, get, instance, physical, graphics, decoding)?
+        let find = Vk.address(get, instance, c_text("vkGetDeviceProcAddr"))
+        let calls = Calls.load(find, handle)
+        let queue = 0u64
+        Vk.queue(calls.get_queue, handle, decoding, 0, mut queue)
+        return Device {
+            instance, physical, handle, graphics, decoding, queue, memory: memory_kinds(mut b, get, instance, physical), calls, destroy_instance: destroy,
+            capabilities: Vk.address(get, instance, c_text("vkGetPhysicalDeviceVideoCapabilitiesKHR")),
+        }
+    }
+    fail Unavailable { what: "no graphics card here decodes H.264 with Vulkan" }
+}
+
+/// The families that draw and decode, if the card has all we need.
+priv fn find_queues(mut b: Block, get: u64, instance: u64, physical: u64) -> Option<(u32, u32)> needs { Vk } {
+    b.clear()
+    let room = b.room(1000 * 260)
+    b.send()
+    Vk.fill(Vk.address(get, instance, c_text("vkGetPhysicalDeviceProperties")), physical, room)
+    if read_u32(room) < API_1_3 { return .None }
+    let count = 1000u32
+    if Vk.list_of(Vk.address(get, instance, c_text("vkEnumerateDeviceExtensionProperties")), physical, 0, mut count, room) < 0 { return .None }
+    let there = names_at(room, count)
+    for s in DRAWING { if !there.contains(s) { return .None } }
+    for s in DECODING { if !there.contains(s) { return .None } }
+
+    count = 32
+    b.clear()
+    let codecs = b.next()
+    for _ in 0..32u32 { let _ = b.tagged(1000023012, 0); b.u64(0) }
+    let families = b.next()
+    for i in 0..32u64 { let _ = b.tagged(1000059005, codecs + i * 24); b.words([0; 6]) }
+    b.send()
+    Vk.fill_list(Vk.address(get, instance, c_text("vkGetPhysicalDeviceQueueFamilyProperties2")), physical, mut count, families)
+    let draws: Option<u32> = .None
+    let decodes: Option<u32> = .None
+    for i in 0..count {
+        let flags = read_u32(families + i.to_u64() * 40 + 16)
+        if draws is .None && (flags & QUEUE_GRAPHICS) != 0 { draws = .Some(i) }
+        // Pictures are copied right where they are decoded.
+        let both = QUEUE_DECODE | QUEUE_TRANSFER
+        if decodes is .None && (flags & both) == both && (read_u32(codecs + i.to_u64() * 24 + 16) & CODEC_H264) != 0 { decodes = .Some(i) }
+    }
+    match (draws, decodes) { (.Some(x), .Some(y)) => .Some((x, y)), _ => .None }
+}
+
+priv fn open_device(mut b: Block, get: u64, instance: u64, physical: u64, graphics: u32, decoding: u32) -> u64 needs { Vk } fails { Unavailable } {
+    b.clear()
+    let priority = b.next()
+    // 1.0
+    b.u32(0x3f80_0000)
+    let queues = b.next()
+    for family in [graphics, decoding] {
+        let _ = b.tagged(2, 0)
+        b.u32(0); b.u32(family); b.u32(1); b.u64(priority)
+    }
+    let names: Vec<str> = []
+    for s in DRAWING { names.push(s.clone()) }
+    for s in DECODING { names.push(s.clone()) }
+    let list = b.texts(names)
+    let sync = b.tagged(1000314007, 0)
+    b.u32(1)
+    let ycbcr = b.tagged(1000156004, sync)
+    b.u32(1)
+    let info = b.tagged(3, ycbcr)
+    b.u32(0); b.u32(2); b.u64(queues); b.u32(0); b.u64(0); b.u32(names.len().to_u32()); b.u64(list); b.u64(0)
+    b.send()
+    let handle = 0u64
+    check(Vk.make(Vk.address(get, instance, c_text("vkCreateDevice")), physical, info, 0, mut handle), "opening the device")?
+    handle
+}
+
+/// The flags of each kind of memory.
+priv fn memory_kinds(mut b: Block, get: u64, instance: u64, physical: u64) -> [u32; 32] needs { Vk } {
+    b.clear()
+    let room = b.room(1024)
+    b.send()
+    Vk.fill(Vk.address(get, instance, c_text("vkGetPhysicalDeviceMemoryProperties")), physical, room)
+    let kinds = [0u32; 32]
+    for i in 0..std.num.min(read_u32(room).to_u64(), 32) { kinds[i] = read_u32(room + 4 + i * 8) }
+    kinds
+}
+
+priv fn Calls.load(find: u64, device: u64) -> Calls needs { Vk } {
+    Calls {
+        get_queue: Vk.address(find, device, c_text("vkGetDeviceQueue"))
+        wait_idle: Vk.address(find, device, c_text("vkDeviceWaitIdle"))
+        destroy_device: Vk.address(find, device, c_text("vkDestroyDevice"))
+        allocate: Vk.address(find, device, c_text("vkAllocateMemory"))
+        free: Vk.address(find, device, c_text("vkFreeMemory"))
+        map: Vk.address(find, device, c_text("vkMapMemory"))
+        create_buffer: Vk.address(find, device, c_text("vkCreateBuffer"))
+        destroy_buffer: Vk.address(find, device, c_text("vkDestroyBuffer"))
+        buffer_needs: Vk.address(find, device, c_text("vkGetBufferMemoryRequirements"))
+        bind_buffer: Vk.address(find, device, c_text("vkBindBufferMemory"))
+        create_image: Vk.address(find, device, c_text("vkCreateImage"))
+        destroy_image: Vk.address(find, device, c_text("vkDestroyImage"))
+        image_needs: Vk.address(find, device, c_text("vkGetImageMemoryRequirements"))
+        bind_image: Vk.address(find, device, c_text("vkBindImageMemory"))
+        create_view: Vk.address(find, device, c_text("vkCreateImageView"))
+        destroy_view: Vk.address(find, device, c_text("vkDestroyImageView"))
+        create_fence: Vk.address(find, device, c_text("vkCreateFence"))
+        destroy_fence: Vk.address(find, device, c_text("vkDestroyFence"))
+        wait_fences: Vk.address(find, device, c_text("vkWaitForFences"))
+        reset_fences: Vk.address(find, device, c_text("vkResetFences"))
+        create_queries: Vk.address(find, device, c_text("vkCreateQueryPool"))
+        destroy_queries: Vk.address(find, device, c_text("vkDestroyQueryPool"))
+        query_results: Vk.address(find, device, c_text("vkGetQueryPoolResults"))
+        create_pool: Vk.address(find, device, c_text("vkCreateCommandPool"))
+        destroy_pool: Vk.address(find, device, c_text("vkDestroyCommandPool"))
+        allocate_commands: Vk.address(find, device, c_text("vkAllocateCommandBuffers"))
+        begin: Vk.address(find, device, c_text("vkBeginCommandBuffer"))
+        end: Vk.address(find, device, c_text("vkEndCommandBuffer"))
+        submit: Vk.address(find, device, c_text("vkQueueSubmit"))
+        barrier: Vk.address(find, device, c_text("vkCmdPipelineBarrier2"))
+        copy_image: Vk.address(find, device, c_text("vkCmdCopyImage"))
+        copy_out: Vk.address(find, device, c_text("vkCmdCopyImageToBuffer"))
+        reset_queries: Vk.address(find, device, c_text("vkCmdResetQueryPool"))
+        begin_query: Vk.address(find, device, c_text("vkCmdBeginQuery"))
+        end_query: Vk.address(find, device, c_text("vkCmdEndQuery"))
+        create_session: Vk.address(find, device, c_text("vkCreateVideoSessionKHR"))
+        destroy_session: Vk.address(find, device, c_text("vkDestroyVideoSessionKHR"))
+        session_needs: Vk.address(find, device, c_text("vkGetVideoSessionMemoryRequirementsKHR"))
+        bind_session: Vk.address(find, device, c_text("vkBindVideoSessionMemoryKHR"))
+        create_parameters: Vk.address(find, device, c_text("vkCreateVideoSessionParametersKHR"))
+        destroy_parameters: Vk.address(find, device, c_text("vkDestroyVideoSessionParametersKHR"))
+        begin_coding: Vk.address(find, device, c_text("vkCmdBeginVideoCodingKHR"))
+        control_coding: Vk.address(find, device, c_text("vkCmdControlVideoCodingKHR"))
+        decode: Vk.address(find, device, c_text("vkCmdDecodeVideoKHR"))
+        end_coding: Vk.address(find, device, c_text("vkCmdEndVideoCodingKHR"))
+    }
+}
+
+/// Memory of a kind in `kinds` that has all of `flags`, or 0.
+fn Device.allocate(d: Device, mut b: Block, size: u64, kinds: u32, flags: u32) -> u64 needs { Vk } {
+    for i in 0..32u32 {
+        if ((kinds >> i) & 1) == 0 || (d.memory[i.to_u64()] & flags) != flags { continue }
+        b.clear()
+        let info = b.tagged(5, 0)
+        b.u64(size); b.u32(i)
+        b.send()
+        let memory = 0u64
+        if Vk.make(d.calls.allocate, d.handle, info, 0, mut memory) == 0 { return memory }
+    }
+    0
+}
+
+/// Size and kinds of `VkMemoryRequirements`.
+fn needs_at(at: u64) -> (u64, u32) needs { Vk } {
+    let raw = read_bytes(at, 20)
+    (std.bytes.load_u64_le(raw, 0), std.bytes.load_u32_le(raw, 16))
+}
+
+/// Memory that both the card and the program see.
+@derive(Copy)
+struct Buffer { handle: u64 = 0, memory: u64 = 0, at: u64 = 0, size: u64 = 0 }
+
+/// Its `at` is 0 if there is no such memory. `chain` is an address in `b`, which goes on after it.
+fn Device.buffer(d: Device, mut b: Block, size: u64, purpose: u32, chain: u64, flags: u32) -> Buffer needs { Vk } {
+    let c = d.calls
+    let info = b.tagged(12, chain)
+    b.u32(0); b.u64(size); b.u32(purpose); b.u32(0); b.u32(0); b.u64(0)
+    let room = b.room(24)
+    b.send()
+    let made = Buffer { size }
+    if Vk.make(c.create_buffer, d.handle, info, 0, mut made.handle) != 0 { return Buffer {} }
+    Vk.fill_of(c.buffer_needs, d.handle, made.handle, room)
+    let (bytes, kinds) = needs_at(room)
+    made.memory = d.allocate(mut b, bytes, kinds, flags)
+    let ready = made.memory != 0 && Vk.bind(c.bind_buffer, d.handle, made.handle, made.memory, 0) == 0 && Vk.map(c.map, d.handle, made.memory, 0, size, 0, mut made.at) == 0
+    if ready { return made }
+    d.free(made)
+    Buffer {}
+}
+
+/// Freeing memory also unmaps it.
+fn Device.free(d: Device, b: Buffer) needs { Vk } {
+    Vk.drop(d.calls.destroy_buffer, d.handle, b.handle, 0)
+    Vk.drop(d.calls.free, d.handle, b.memory, 0)
+}
+
+/// Sends commands to one queue and waits for them.
+struct Recorder { block: Block, queue: u64, pool: u64 = 0, commands: u64 = 0, fence: u64 = 0, fixed: u64 = 0 }
+
+fn Recorder.new(d: Device, family: u32, queue: u64) -> Recorder needs { Vk } fails { Unavailable } {
+    let c = d.calls
+    let r = Recorder { block: Block.new(1 << 16), queue, fixed: Vk.allocate(1, 256) }
+    let pool_info = r.block.tagged(39, 0)
+    r.block.u32(2); r.block.u32(family)
+    let fence_info = r.block.tagged(8, 0)
+    r.block.u32(0)
+    r.block.send()
+    let made = Vk.make(c.create_pool, d.handle, pool_info, 0, mut r.pool) == 0 && Vk.make(c.create_fence, d.handle, fence_info, 0, mut r.fence) == 0
+    if made {
+        r.block.clear()
+        let info = r.block.tagged(40, 0)
+        r.block.u64(r.pool); r.block.u32(0); r.block.u32(1)
+        r.block.send()
+        made = Vk.commands(c.allocate_commands, d.handle, info, mut r.commands) == 0
+    }
+    if !made {
+        r.close(d)
+        fail Unavailable { what: "Vulkan: no command buffer" }
+    }
+    // What `begin` and `run` read is always the same.
+    let b = Block { base: r.fixed, size: 256, bytes: std.bytes.Bytes.new() }
+    let _ = b.tagged(42, 0)
+    b.u32(1); b.u64(0)
+    let list = b.next()
+    b.u64(r.commands); b.u64(r.fence)
+    let _ = b.tagged(4, 0)
+    b.u32(0); b.u64(0); b.u64(0); b.u32(1); b.u64(list); b.u32(0); b.u64(0)
+    b.send()
+    r
+}
+
+/// The result of Vulkan, 0 if all is well.
+fn Recorder.begin(r: Recorder, d: Device) -> i32 needs { Vk } { Vk.begin(d.calls.begin, r.commands, r.fixed) }
+
+/// Runs what was recorded since `begin`. Gives up after a second.
+fn Recorder.run(r: Recorder, d: Device) -> i32 needs { Vk } {
+    let c = d.calls
+    let fence = r.fixed + 40
+    let result = Vk.finish(c.end, r.commands)
+    if result == 0 { result = Vk.reset(c.reset_fences, d.handle, 1, fence) }
+    if result == 0 { result = Vk.submit(c.submit, r.queue, 1, r.fixed + 48, r.fence) }
+    if result == 0 { result = Vk.wait(c.wait_fences, d.handle, 1, fence, 1, 1_000_000_000) }
+    result
+}
+
+fn Recorder.close(r: Recorder, d: Device) needs { Vk } {
+    Vk.drop(d.calls.destroy_fence, d.handle, r.fence, 0)
+    Vk.drop(d.calls.destroy_pool, d.handle, r.pool, 0)
+    Vk.release(r.block.base)
+    Vk.release(r.fixed)
+}

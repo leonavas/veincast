@@ -1,0 +1,120 @@
+namespace gpu
+
+/// A picture that later ones may predict from. Its place in `References.slots` is that of its surface.
+@derive(Copy)
+struct Reference { frame_num: u32, long_index: Option<u32> = .None, order: [i32; 2] }
+
+/// Reference marking (8.2.5) and picture order count (8.2.1) for streams of whole frames without B pictures.
+struct References {
+    slots: Vec<Option<Reference>>
+    /// Frame number of the last reference picture. `None` until there was one.
+    last: Option<u32> = .None
+    /// `prevPicOrderCntMsb` and `prevPicOrderCntLsb`, for order type 0.
+    msb: i32 = 0
+    lsb: i32 = 0
+    /// `prevFrameNum` and `prevFrameNumOffset`, for order type 2.
+    number: u32 = 0
+    offset: u32 = 0
+}
+
+/// Checks that nothing is missing before the picture, and returns its `PicOrderCnt`.
+fn References.begin(mut r: References, sps: transfuse.h264.Sps, h: transfuse.h264.SliceHeader) -> [i32; 2] fails { transfuse.media.Error } {
+    let numbers = 1u32 << sps.frame_num_bits
+    if h.idr {
+        for at in mut r.slots { at = .None }
+        r.msb = 0
+        r.lsb = 0
+        r.offset = 0
+    } else {
+        let .Some(last) = r.last else { fail .Malformed { what: "a picture before the first key picture" } }
+        if h.frame_num != last && h.frame_num != (last + 1) % numbers { fail .Malformed { what: "gap in frame_num" } }
+    }
+    if sps.poc_type == 0 {
+        let wrap = (1u32 << sps.poc_lsb_bits).to_i32()
+        let lsb = h.poc_lsb.to_i32()
+        let msb = if lsb < r.lsb && r.lsb - lsb >= wrap / 2 { r.msb + wrap } else if lsb > r.lsb && lsb - r.lsb > wrap / 2 { r.msb - wrap } else { r.msb }
+        if h.nal_ref_idc != 0 {
+            r.msb = msb
+            r.lsb = lsb
+        }
+        return [msb + lsb, msb + lsb + h.delta_poc_bottom]
+    }
+    if !h.idr && r.number > h.frame_num { r.offset += numbers }
+    r.number = h.frame_num
+    let twice = (2 * (r.offset + h.frame_num)).to_i32()
+    let order = if h.nal_ref_idc == 0 { twice - 1 } else { twice }
+    [order, order]
+}
+
+/// A surface that no later picture needs.
+fn References.free_slot(r: References) -> u64 fails { transfuse.media.Error } {
+    r.slots.find_index({ s => s is .None }) ?? fail .Malformed { what: "too many reference pictures" }
+}
+
+/// Marks the pictures once the one in `slot` is decoded.
+fn References.finish(mut r: References, sps: transfuse.h264.Sps, h: transfuse.h264.SliceHeader, slot: u64, order: [i32; 2]) {
+    if h.nal_ref_idc == 0 { return }
+    r.last = .Some(h.frame_num)
+    let now = Reference { frame_num: h.frame_num, order }
+    if h.idr {
+        if h.long_term_idr { now.long_index = .Some(0) }
+    } else if h.adaptive_marking {
+        for op in h.mmco {
+            match op {
+                .UnmarkShort { diff } => if r.short(sps, h, diff) is .Some(i) { r.slots[i] = .None },
+                .UnmarkLong { pic_num } => r.drop_long(pic_num),
+                .ShortToLong { diff, idx } => if r.short(sps, h, diff) is .Some(i) {
+                    r.drop_long(idx)
+                    if r.slots[i] is .Some(was) { r.slots[i] = .Some(Reference { long_index: .Some(idx), ..was }) }
+                },
+                .MaxLongIdx { plus1 } => for i in 0..r.slots.len() {
+                    if r.slots[i] is .Some(s) { if s.long_index is .Some(k) { if k >= plus1 { r.slots[i] = .None } } }
+                },
+                .CurrentToLong { idx } => {
+                    r.drop_long(idx)
+                    now.long_index = .Some(idx)
+                },
+                // `Live` refuses it.
+                .UnmarkAll => {},
+            }
+        }
+    } else if r.count() >= std.num.max(sps.max_ref_frames.to_u64(), 1) {
+        if r.oldest(sps, h) is .Some(i) { r.slots[i] = .None }
+    }
+    r.slots[slot] = .Some(now)
+}
+
+priv fn References.count(r: References) -> u64 { r.slots.fold(0u64) { n, s => if s is .Some(_) { n + 1 } else { n } } }
+
+/// How far before the picture a short-term reference is: `CurrPicNum - PicNum`.
+priv fn distance(sps: transfuse.h264.Sps, h: transfuse.h264.SliceHeader, s: Reference) -> u32 {
+    let numbers = 1u32 << sps.frame_num_bits
+    (h.frame_num + numbers - s.frame_num) % numbers
+}
+
+priv fn References.short(r: References, sps: transfuse.h264.Sps, h: transfuse.h264.SliceHeader, diff: u32) -> Option<u64> {
+    for i in 0..r.slots.len() {
+        if r.slots[i] is .Some(s) { if s.long_index is .None && distance(sps, h, s) == diff { return .Some(i) } }
+    }
+    .None
+}
+
+priv fn References.drop_long(mut r: References, index: u32) {
+    for i in 0..r.slots.len() {
+        if r.slots[i] is .Some(s) { if s.long_index == .Some(index) { r.slots[i] = .None } }
+    }
+}
+
+priv fn References.oldest(r: References, sps: transfuse.h264.Sps, h: transfuse.h264.SliceHeader) -> Option<u64> {
+    let found: Option<u64> = .None
+    let most = 0u32
+    for i in 0..r.slots.len() {
+        if r.slots[i] is .Some(s) {
+            if s.long_index is .None && distance(sps, h, s) >= most {
+                most = distance(sps, h, s)
+                found = .Some(i)
+            }
+        }
+    }
+    found
+}

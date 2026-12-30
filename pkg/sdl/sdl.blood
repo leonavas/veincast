@@ -1,0 +1,135 @@
+/// The part of SDL3 the client uses. Handles are plain addresses, 0 for NULL, and text goes in
+/// NUL-terminated: see `text`.
+namespace sdl
+
+pub shareable extern service Sdl {
+    fn init(flags: u32) -> bool = "SDL_Init"
+    fn quit() = "SDL_Quit"
+    priv fn error_at() -> u64 = "SDL_GetError"
+    priv fn length(at: u64) -> u64 = "SDL_strlen"
+    priv fn copy(@ptr mut to: [u8], from: u64, size: u64) -> u64 = "SDL_strlcpy"
+    fn free(at: u64) = "SDL_free"
+    fn set_metadata(@ptr name: [u8], @ptr version: [u8], @ptr id: [u8]) -> bool = "SDL_SetAppMetadata"
+    fn set_hint(@ptr name: [u8], @ptr value: [u8]) -> bool = "SDL_SetHint"
+
+    fn create_window(@ptr title: [u8], w: i32, h: i32, flags: u64) -> u64 = "SDL_CreateWindow"
+    fn destroy_window(window: u64) = "SDL_DestroyWindow"
+    fn show_window(window: u64) -> bool = "SDL_ShowWindow"
+    fn set_title(window: u64, @ptr title: [u8]) -> bool = "SDL_SetWindowTitle"
+    fn set_window_size(window: u64, w: i32, h: i32) -> bool = "SDL_SetWindowSize"
+    fn window_size(window: u64, mut w: i32, mut h: i32) -> bool = "SDL_GetWindowSize"
+    fn set_fullscreen(window: u64, on: bool) -> bool = "SDL_SetWindowFullscreen"
+    fn set_on_top(window: u64, on: bool) -> bool = "SDL_SetWindowAlwaysOnTop"
+    fn primary_display() -> u32 = "SDL_GetPrimaryDisplay"
+    fn usable_bounds(display: u32, @ptr mut rect: [i32]) -> bool = "SDL_GetDisplayUsableBounds"
+    fn start_text_input(window: u64) -> bool = "SDL_StartTextInput"
+
+    fn create_renderer(window: u64, name: u64) -> u64 = "SDL_CreateRenderer"
+    fn create_renderer_with(props: u32) -> u64 = "SDL_CreateRendererWithProperties"
+    fn create_surface(window: u64, instance: u64, allocator: u64, mut surface: u64) -> bool = "SDL_Vulkan_CreateSurface"
+    fn destroy_surface(instance: u64, surface: u64, allocator: u64) = "SDL_Vulkan_DestroySurface"
+    fn destroy_renderer(renderer: u64) = "SDL_DestroyRenderer"
+    fn output_size(renderer: u64, mut w: i32, mut h: i32) -> bool = "SDL_GetCurrentRenderOutputSize"
+    fn set_draw_color(renderer: u64, r: u8, g: u8, b: u8, a: u8) -> bool = "SDL_SetRenderDrawColor"
+    fn clear(renderer: u64) -> bool = "SDL_RenderClear"
+    fn present(renderer: u64) -> bool = "SDL_RenderPresent"
+    fn draw_rotated(renderer: u64, texture: u64, source: u64, @ptr to: [f32], angle: f64, center: u64, flip: i32) -> bool = "SDL_RenderTextureRotated"
+
+    fn create_properties() -> u32 = "SDL_CreateProperties"
+    fn destroy_properties(props: u32) = "SDL_DestroyProperties"
+    fn set_pointer(props: u32, @ptr name: [u8], value: u64) -> bool = "SDL_SetPointerProperty"
+    fn set_text(props: u32, @ptr name: [u8], @ptr value: [u8]) -> bool = "SDL_SetStringProperty"
+    fn set_number(props: u32, @ptr name: [u8], value: i64) -> bool = "SDL_SetNumberProperty"
+    fn create_texture(renderer: u64, props: u32) -> u64 = "SDL_CreateTextureWithProperties"
+    fn destroy_texture(texture: u64) = "SDL_DestroyTexture"
+    fn update_yuv(texture: u64, rect: u64, @ptr y: [u8], y_pitch: i32, @ptr u: [u8], u_pitch: i32, @ptr v: [u8], v_pitch: i32) -> bool = "SDL_UpdateYUVTexture"
+
+    fn wait_event(@ptr mut event: [u8]) -> bool = "SDL_WaitEvent"
+    fn poll_event(@ptr mut event: [u8]) -> bool = "SDL_PollEvent"
+    fn push_event(@ptr mut event: [u8]) -> bool = "SDL_PushEvent"
+    fn mod_state() -> u16 = "SDL_GetModState"
+
+    fn set_clipboard(@ptr text: [u8]) -> bool = "SDL_SetClipboardText"
+    fn clipboard() -> u64 = "SDL_GetClipboardText"
+
+    fn open_audio(device: u32, @ptr spec: [i32], callback: u64, data: u64) -> u64 = "SDL_OpenAudioDeviceStream"
+    fn resume_audio(stream: u64) -> bool = "SDL_ResumeAudioStreamDevice"
+    fn put_audio(stream: u64, @ptr data: [u8], len: i32) -> bool = "SDL_PutAudioStreamData"
+    fn queued_audio(stream: u64) -> i32 = "SDL_GetAudioStreamQueued"
+    fn clear_audio(stream: u64) -> bool = "SDL_ClearAudioStream"
+    fn set_audio_ratio(stream: u64, ratio: f32) -> bool = "SDL_SetAudioStreamFrequencyRatio"
+    fn destroy_audio(stream: u64) = "SDL_DestroyAudioStream"
+}
+
+pub const INIT_AUDIO: u32 = 0x10
+pub const INIT_VIDEO: u32 = 0x20
+pub const WINDOW_FULLSCREEN: u64 = 0x1
+pub const WINDOW_HIDDEN: u64 = 0x8
+pub const WINDOW_RESIZABLE: u64 = 0x20
+pub const WINDOW_HIGH_PIXEL_DENSITY: u64 = 0x2000
+pub const WINDOW_VULKAN: u64 = 0x1000_0000
+pub const PIXELS_IYUV: i64 = 0x5655_5949
+pub const PIXELS_NV12: i64 = 0x3231_564e
+pub const ACCESS_STATIC: i64 = 0
+pub const ACCESS_STREAMING: i64 = 1
+pub const AUDIO_S16LE: i32 = 0x8010
+pub const DEFAULT_PLAYBACK: u32 = 0xffff_ffff
+pub const TOUCH_MOUSE: u32 = 0xffff_ffff
+
+pub const QUIT: u32 = 0x100
+pub const WINDOW_EXPOSED: u32 = 0x204
+pub const WINDOW_RESIZED: u32 = 0x206
+pub const WINDOW_PIXELS_RESIZED: u32 = 0x207
+pub const KEY_DOWN: u32 = 0x300
+pub const KEY_UP: u32 = 0x301
+pub const TEXT_INPUT: u32 = 0x303
+pub const MOUSE_MOTION: u32 = 0x400
+pub const MOUSE_DOWN: u32 = 0x401
+pub const MOUSE_UP: u32 = 0x402
+pub const MOUSE_WHEEL: u32 = 0x403
+pub const FINGER_DOWN: u32 = 0x700
+pub const FINGER_UP: u32 = 0x701
+pub const FINGER_MOTION: u32 = 0x702
+pub const FINGER_CANCELED: u32 = 0x703
+
+/// A text as SDL takes it. What follows a NUL inside it is lost.
+pub fn text(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1)
+    b.push_str(s)
+    b.push_byte(0)
+    b.into_vec()
+}
+
+/// Copies the text at `at`, or nothing for NULL.
+pub fn text_at(at: u64) -> str needs { Sdl } {
+    if at == 0 { return "" }
+    let n = Sdl.length(at)
+    let b: Vec<u8> = Vec.filled(n + 1, 0u8)
+    let _ = Sdl.copy(mut b, at, n + 1)
+    b.truncate(n)
+    std.text.from_utf8(b) ?? ""
+}
+
+pub fn error() -> str needs { Sdl } { text_at(Sdl.error_at()) }
+
+pub fn clipboard_text() -> str needs { Sdl } {
+    let at = Sdl.clipboard()
+    let s = text_at(at)
+    Sdl.free(at)
+    s
+}
+
+/// An `SDL_Event`, read by the offsets of its members.
+pub struct Event { pub bytes: [u8; 128] }
+
+pub fn Event.new() -> Event { Event { bytes: [0u8; 128] } }
+pub fn Event.of_kind(kind: u32) -> Event {
+    let e = Event.new()
+    for i in 0..4u64 { e.bytes[i] = ((kind >> (8 * i).to_u32()) & 255).to_u8() }
+    e
+}
+pub fn Event.kind(e: Event) -> u32 { e.u32_at(0) }
+pub fn Event.u32_at(e: Event, at: u64) -> u32 { std.bytes.load_u32_le(e.bytes, at) }
+pub fn Event.u16_at(e: Event, at: u64) -> u16 { std.bytes.load_u16_le(e.bytes, at) }
+pub fn Event.u64_at(e: Event, at: u64) -> u64 { std.bytes.load_u64_le(e.bytes, at) }
+pub fn Event.f32_at(e: Event, at: u64) -> f32 { std.f32.from_bits(e.u32_at(at)) }

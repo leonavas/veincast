@@ -1,0 +1,83 @@
+namespace gpu
+
+/// Copies pictures to where the program can read them. It uses the queue that draws, so it belongs to the
+/// thread that does.
+pub struct Reader { device: Device, recorder: Recorder, buffer: Buffer }
+
+priv const HOST_CACHED: u32 = 0xe
+
+pub fn Reader.new(device: Device) -> Reader needs { Vk } fails { Unavailable } {
+    let queue = 0u64
+    Vk.queue(device.calls.get_queue, device.handle, device.graphics, 0, mut queue)
+    Reader { device, recorder: Recorder.new(device, device.graphics, queue)?, buffer: Buffer {} }
+}
+
+pub fn Reader.close(move r: Reader) needs { Vk } {
+    if r.buffer.handle != 0 { r.device.free(r.buffer) }
+    r.recorder.close(r.device)
+}
+
+/// The luma of a picture that was not given back yet, its rows one after the other. False, and nothing in
+/// `out`, if the card refuses.
+pub fn Reader.luma(mut r: Reader, p: Picture, mut out: std.bytes.Bytes) -> bool needs { Vk } {
+    out.clear()
+    let size = p.width * p.height
+    if !r.fetch(p) { return false }
+    out.resize(size, 0)
+    let _ = Vk.read(mut out.slice_mut(0, size), r.buffer.at, size)
+    true
+}
+
+/// Appends all of a picture as I420.
+pub fn Reader.write_raw(mut r: Reader, p: Picture, mut out: std.bytes.Bytes) -> bool needs { Vk } {
+    if !r.fetch(p) { return false }
+    let size = p.width * p.height
+    let raw = read_bytes(r.buffer.at, size * 3 / 2)
+    out.push_bytes(raw[..size])
+    let from = out.len()
+    let half = size / 4
+    out.resize(from + 2 * half, 0)
+    let to = out.slice_mut(from, from + 2 * half)
+    for i in 0..half {
+        to[i] = raw[size + 2 * i]
+        to[half + i] = raw[size + 2 * i + 1]
+    }
+    true
+}
+
+/// Brings a picture into `buffer`, as NV12.
+priv fn Reader.fetch(mut r: Reader, p: Picture) -> bool needs { Vk } {
+    let size = p.width * p.height
+    if r.buffer.size < size * 3 / 2 {
+        if r.buffer.handle != 0 { r.device.free(r.buffer) }
+        r.recorder.block.clear()
+        r.buffer = r.device.buffer(mut r.recorder.block, size * 3 / 2, TO_COPY_INTO, 0, HOST_CACHED)
+        if r.buffer.at == 0 { return false }
+    }
+    let (at, planes) = r.recorder.block.build_copy(p)
+    let c = r.device.calls
+    let cmd = r.recorder.commands
+    if r.recorder.begin(r.device) != 0 { return false }
+    Vk.record(c.barrier, cmd, at[0])
+    Vk.copy_out(c.copy_out, cmd, p.image, COPY_FROM, r.buffer.handle, 2, planes)
+    Vk.record(c.barrier, cmd, at[1])
+    r.recorder.run(r.device) == 0
+}
+
+/// The barriers before and after the copy, and its regions.
+priv fn Block.build_copy(mut b: Block, p: Picture) -> ([u64; 2], u64) needs { Vk } {
+    let (wide, high) = (p.width.to_u32(), p.height.to_u32())
+    b.clear()
+    let before = b.next()
+    b.barrier(p.image, FOR_SHADERS, COPY_FROM, READS, COPIES_FROM)
+    let before = b.dependency(0, 0, 1, before)
+    let after = b.next()
+    b.barrier(p.image, COPY_FROM, FOR_SHADERS, COPIES_FROM, READS)
+    let done = b.memory_barrier(COPIES_INTO, HOST_READS)
+    let after = b.dependency(1, done, 1, after)
+    let planes = b.next()
+    b.u64(0); b.words([0, 0, 0x10, 0, 0, 1, 0, 0, 0, wide, high, 1])
+    b.u64(p.width * p.height); b.words([0, 0, 0x20, 0, 0, 1, 0, 0, 0, wide / 2, high / 2, 1])
+    b.send()
+    ([before, after], planes)
+}

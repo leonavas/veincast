@@ -1,0 +1,10 @@
+/// Video decoding on the graphics card, through Vulkan Video.
+Package {
+    name: "gpu"
+    caps: []
+    deps: [Dep { name: "transfuse" }]
+    ffi: .Some { value: Ffi {
+        symbols: ["dlopen", "dlsym", "calloc", "free", "memcpy", "@indirect"]
+        common: Link {}
+    } }
+}
