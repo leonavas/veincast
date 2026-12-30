@@ -1,0 +1,26 @@
+namespace transfuse.pipeline
+
+/// Rows of one picture that may be on their way at once. What rows leave for the next one is kept in rings of
+/// this many.
+pub const KEPT_ROWS: u64 = 4
+/// The ring place of row `y`.
+@inline(always) @overflow(wrap)
+pub fn kept(y: u64) -> u64 { y & (KEPT_ROWS - 1) }
+
+/// Waits until `counts[at]` is at least `need`. For rows that follow the one above them.
+@inline
+pub fn wait_for(counts: [std.sync.Atomic<u64>], at: u64, need: u64) {
+    if counts[at].load(.Acquire) < need { wait_long(counts, at, need) }
+}
+
+/// Sets all counts back to 0, while no row is on its way.
+pub fn clear_counts(counts: [std.sync.Atomic<u64>]) { for i in 0..counts.len() { counts[i].store(0, .Relaxed) } }
+
+@cold
+priv fn wait_long(counts: [std.sync.Atomic<u64>], at: u64, need: u64) {
+    // The row above is usually microseconds ahead, while waking up from a nap takes many times that.
+    for _ in 0..300000u64 { if counts[at].load(.Acquire) >= need { return } }
+    let nap = std.sync.WaitFlag.new()
+    while counts[at].load(.Acquire) < need { let _ = nap.wait_timeout(20_000) }
+    std.sync.WaitFlag.close(move nap)
+}

@@ -1,0 +1,345 @@
+namespace transfuse.h264
+
+/// CABAC decoding of one slice's syntax elements (9.3). Binarizations follow 9.3.2 and contexts
+/// 9.3.3.1; the caller derives every `inc` (ctxIdxInc of the first bin) from neighbouring
+/// macroblocks. Nothing here fails: values a valid stream can't hold are returned as they are, and
+/// unbounded codes are cut off, so callers validate values and check `c.overrun()` per macroblock.
+pub struct SliceCabac {
+    pub c: transfuse.bits.Cabac
+    /// By ctxIdx.
+    pub ctx: [u8; 1024]
+}
+
+/// Starts at byte `at` of `data` with the contexts of 9.3.1.1.
+pub fn SliceCabac.start(data: [u8], at: u64, kind: SliceKind, init_idc: u32, qp: i32) -> SliceCabac {
+    SliceCabac { c: transfuse.bits.Cabac.start(data, at), ctx: initial_contexts(kind, init_idc, qp) }
+}
+
+/// Restarts the arithmetic decoder at byte `at`, after PCM samples. Contexts stay.
+pub fn SliceCabac.resume(mut s: SliceCabac, at: u64) {
+    s.c.restart(at)
+}
+
+@inline(always)
+priv fn SliceCabac.bin(mut s: SliceCabac, idx: u32) -> u32 { s.c.bin(mut s.ctx[(idx & 1023).to_u64()]) }
+
+// Elements of several bins run on a local copy of the engine, which stays in machine registers. A
+// `refill` leaves enough bits for four context bins.
+
+/// A bin with context `idx`, from bits a `refill` has left.
+@inline(always)
+priv fn step(mut c: transfuse.bits.Core, mut ctx: [u8; 1024], idx: u32) -> u32 { c.bin(mut ctx[(idx & 1023).to_u64()]) }
+
+/// The Exp-Golomb code of order `k` (9.3.2.3), leaving enough bits for a sign.
+@inline(always) @overflow(wrap)
+priv fn escape(mut c: transfuse.bits.Core, data: [u8], k: u32) -> u32 {
+    c.refill(data)
+    let bins = c.peek_bypass()
+    let ones = ((bins ^ 0xffffffff) << (32 - transfuse.bits.PEEK)).leading_zeros()
+    let size = 2 * ones + 1 + k
+    let v = 0u32
+    if size <= transfuse.bits.PEEK {
+        c.skip_bypass(bins, size)
+        v = (((1 << ones) - 1) << k) + ((bins >> (transfuse.bits.PEEK - size)) & ((1 << (ones + k)) - 1))
+    } else {
+        // Through a copy, so `c` stays in registers.
+        let slow = c
+        v = slow.exp_golomb(data, k)
+        c = slow
+    }
+    c.refill(data)
+    v
+}
+
+pub fn SliceCabac.mb_skip(mut s: SliceCabac, kind: SliceKind, inc: u32) -> bool {
+    s.bin((if kind == .B { 24 } else { 11 }) + inc) != 0
+}
+
+pub fn SliceCabac.mb_field(mut s: SliceCabac, inc: u32) -> bool { s.bin(70 + inc) != 0 }
+
+pub fn SliceCabac.end_of_slice(mut s: SliceCabac) -> bool { s.c.terminate() }
+
+/// `mb_type` in I slices: table 7-11, 25 for PCM.
+pub fn SliceCabac.mb_type_i(mut s: SliceCabac, inc: u32) -> u32 {
+    if s.bin(3 + inc) == 0 { return 0 }
+    s.intra_16x16(6, 7, 8, 9, 10)
+}
+
+/// The rest of table 9-36 after a first bin of 1. The contexts are those of the luma flag, the two
+/// chroma bins and the two prediction mode bins.
+@overflow(wrap)
+priv fn SliceCabac.intra_16x16(mut s: SliceCabac, luma: u32, chroma: u32, chroma2: u32, mode: u32, mode2: u32) -> u32 {
+    if s.c.terminate() { return 25 }
+    let v = 1 + 12 * s.bin(luma)
+    if s.bin(chroma) != 0 { v += 4 + 4 * s.bin(chroma2) }
+    v += 2 * s.bin(mode)
+    v + s.bin(mode2)
+}
+
+/// `mb_type` in P slices: 0 to 3 from table 7-13, then intra types from 5.
+pub fn SliceCabac.mb_type_p(mut s: SliceCabac) -> u32 {
+    if s.bin(14) != 0 { return 5 + s.intra_suffix(17) }
+    if s.bin(15) == 0 { 3 * s.bin(16) } else { 2 - s.bin(17) }
+}
+
+/// Table 9-36 as the suffix of an inter slice's `mb_type`.
+@overflow(wrap)
+priv fn SliceCabac.intra_suffix(mut s: SliceCabac, offset: u32) -> u32 {
+    if s.bin(offset) == 0 { return 0 }
+    s.intra_16x16(offset + 1, offset + 2, offset + 2, offset + 3, offset + 3)
+}
+
+/// `mb_type` in B slices: 0 to 22 from table 7-14, then intra types from 23.
+@overflow(wrap)
+pub fn SliceCabac.mb_type_b(mut s: SliceCabac, inc: u32) -> u32 {
+    let c = s.c.core
+    c.refill(s.c.data)
+    let v = 0u32
+    if step(mut c, mut s.ctx, 27 + inc) != 0 {
+        if step(mut c, mut s.ctx, 30) == 0 {
+            v = 1 + step(mut c, mut s.ctx, 32)
+        } else {
+            v = step(mut c, mut s.ctx, 31)
+            c.refill(s.c.data)
+            for _ in 0..3u64 { v = (v << 1) | step(mut c, mut s.ctx, 32) }
+            if v < 8 { v += 3 }
+            else if v == 13 {
+                s.c.core = c
+                return 23 + s.intra_suffix(32)
+            }
+            else if v == 14 { v = 11 }
+            else if v == 15 { v = 22 }
+            else { v = 12 + (((v & 7) << 1) | step(mut c, mut s.ctx, 32)) }
+        }
+    }
+    s.c.core = c
+    v
+}
+
+/// `sub_mb_type` in P slices (table 7-17).
+pub fn SliceCabac.sub_type_p(mut s: SliceCabac) -> u32 {
+    if s.bin(21) != 0 { return 0 }
+    if s.bin(22) == 0 { return 1 }
+    3 - s.bin(23)
+}
+
+/// `sub_mb_type` in B slices (table 7-18).
+@overflow(wrap)
+pub fn SliceCabac.sub_type_b(mut s: SliceCabac) -> u32 {
+    let c = s.c.core
+    c.refill(s.c.data)
+    let v = 0u32
+    if step(mut c, mut s.ctx, 36) != 0 {
+        if step(mut c, mut s.ctx, 37) == 0 {
+            v = 1 + step(mut c, mut s.ctx, 39)
+        } else {
+            let more = step(mut c, mut s.ctx, 38)
+            c.refill(s.c.data)
+            if more != 0 && step(mut c, mut s.ctx, 39) != 0 {
+                v = 11 + step(mut c, mut s.ctx, 39)
+            } else {
+                v = 3 + 4 * more + 2 * step(mut c, mut s.ctx, 39)
+                v += step(mut c, mut s.ctx, 39)
+            }
+        }
+    }
+    s.c.core = c
+    v
+}
+
+pub fn SliceCabac.transform8(mut s: SliceCabac, inc: u32) -> bool { s.bin(399 + inc) != 0 }
+
+pub fn SliceCabac.chroma_mode(mut s: SliceCabac, inc: u32) -> u32 {
+    if s.bin(64 + inc) == 0 { return 0 }
+    if s.bin(67) == 0 { return 1 }
+    2 + s.bin(67)
+}
+
+/// -1 to use the predicted Intra 4x4 or 8x8 mode, else `rem_intra4x4_pred_mode`.
+@overflow(wrap)
+pub fn SliceCabac.intra4_mode(mut s: SliceCabac) -> i32 {
+    let c = s.c.core
+    c.refill(s.c.data)
+    let v = -1i32
+    if step(mut c, mut s.ctx, 68) == 0 {
+        let rem = step(mut c, mut s.ctx, 69)
+        rem |= step(mut c, mut s.ctx, 69) << 1
+        rem |= step(mut c, mut s.ctx, 69) << 2
+        v = rem.to_i32()
+    }
+    s.c.core = c
+    v
+}
+
+/// `left` and `top` are the neighbours' coded block patterns: 0x0f if unavailable, 0x2f for PCM and
+/// 0 if skipped. Only quadrants 1 and 3 of `left` and 2 and 3 of `top` matter for luma, so MBAFF
+/// callers can put other quadrants there. `chroma` is false for ChromaArrayType 0 and 3.
+@overflow(wrap)
+pub fn SliceCabac.coded_block_pattern(mut s: SliceCabac, left: u32, top: u32, chroma: bool) -> u32 {
+    let c = s.c.core
+    let l = left ^ 15
+    let t = top ^ 15
+    c.refill(s.c.data)
+    let v = step(mut c, mut s.ctx, 73 + ((l >> 1) & 1) + ((t >> 1) & 2))
+    v |= step(mut c, mut s.ctx, 73 + (v ^ 1) + ((t >> 2) & 2)) << 1
+    v |= step(mut c, mut s.ctx, 73 + ((l >> 3) & 1) + ((v & 1) ^ 1) * 2) << 2
+    v |= step(mut c, mut s.ctx, 73 + ((v >> 2) ^ 1) + ((v & 2) ^ 2)) << 3
+    if chroma {
+        let lc = left >> 4
+        let tc = top >> 4
+        c.refill(s.c.data)
+        if step(mut c, mut s.ctx, 77 + std.num.min(lc, 1) + std.num.min(tc, 1) * 2) != 0 {
+            v += 16 + 16 * step(mut c, mut s.ctx, 81 + (lc >> 1) + (tc >> 1) * 2)
+        }
+    }
+    s.c.core = c
+    v
+}
+
+@overflow(wrap)
+pub fn SliceCabac.qp_delta(mut s: SliceCabac, inc: u32) -> i32 {
+    if s.bin(60 + inc) == 0 { return 0 }
+    let v = 1u32
+    if s.bin(62) != 0 {
+        v = 2
+        while v < 255 && s.bin(63) != 0 { v += 1 }
+    }
+    let half = ((v + 1) >> 1).to_i32()
+    if (v & 1) != 0 { half } else { -half }
+}
+
+/// 32 stands for anything above 31.
+@overflow(wrap)
+pub fn SliceCabac.ref_idx(mut s: SliceCabac, inc: u32) -> u32 {
+    let c = s.c.core
+    c.refill(s.c.data)
+    let v = 0u32
+    if step(mut c, mut s.ctx, 54 + inc) != 0 {
+        v = 1
+        let ctx = 58u32
+        while v < 32 && step(mut c, mut s.ctx, ctx) != 0 {
+            v += 1
+            ctx = 59
+            c.refill(s.c.data)
+        }
+    }
+    s.c.core = c
+    v
+}
+
+/// One component of `mvd_l0` or `mvd_l1`. `abs_sum` is absMvdCompA + absMvdCompB (9.3.3.1.1.7).
+@overflow(wrap)
+pub fn SliceCabac.mvd(mut s: SliceCabac, vertical: bool, abs_sum: u32) -> i32 {
+    let base = if vertical { 47u32 } else { 40u32 }
+    let c = s.c.core
+    c.refill(s.c.data)
+    let v = 0i32
+    if step(mut c, mut s.ctx, base + (if abs_sum > 32 { 2 } else if abs_sum > 2 { 1 } else { 0 })) != 0 {
+        let size = 1u32
+        while size < 9 && step(mut c, mut s.ctx, base + std.num.min(size + 2, 6)) != 0 {
+            size += 1
+            c.refill(s.c.data)
+        }
+        if size == 9 { size += escape(mut c, s.c.data, 3) }
+        let sign = -c.bypass().to_i32()
+        v = (size.to_i32() ^ sign) - sign
+    }
+    s.c.core = c
+    v
+}
+
+/// `cat` is ctxBlockCat, 0 to 13.
+@inline
+pub fn SliceCabac.coded_block_flag(mut s: SliceCabac, cat: u32, inc: u32) -> bool {
+    s.bin(CODED_BLOCK_FLAG[(cat & 15).to_u64()].to_u32() + inc) != 0
+}
+
+const CHROMA_DC: u32 = 3
+
+/// The rest of `residual_block_cabac` after a set `coded_block_flag`. Codes scan positions
+/// `first..=last` and appends the block's header and packed coefficients to `levels`, highest
+/// scan position first. Returns their number. `scan` maps scan positions to coefficient positions.
+/// `first` is 1 for the AC categories, whose level lists start there.
+@inline(never) @overflow(wrap)
+pub fn SliceCabac.residual(mut s: SliceCabac, cat: u32, field: bool, block: u32, scan: [u8], first: u32, last: u32, mut levels: Vec<i32>) -> u32 {
+    let c = s.c.core
+    let n = last - first
+    let row = if field { 1u64 } else { 0u64 }
+    let sig = SIGNIFICANT[row][(cat & 15).to_u64()].to_u32()
+    let end = LAST[row][(cat & 15).to_u64()].to_u32()
+    let (map, at) = if n == 63 {
+        if field { significance(mut c, s.c.data, mut s.ctx, sig, end, n, false, true, SIG_8X8_FIELD, LAST_8X8) }
+        else { significance(mut c, s.c.data, mut s.ctx, sig, end, n, false, true, SIG_8X8_FRAME, LAST_8X8) }
+    } else if cat == CHROMA_DC {
+        let inc = if n == 7 { CHROMA_DC_422 } else { CHROMA_DC_420 }
+        significance(mut c, s.c.data, mut s.ctx, sig, end, n, true, true, inc, inc)
+    } else {
+        significance(mut c, s.c.data, mut s.ctx, sig, end, n, true, false, LAST_8X8, LAST_8X8)
+    }
+    let count = map.popcount().to_u32()
+    levels.push(block_header(block, count))
+    let abs = ABS_LEVEL[(cat & 15).to_u64()].to_u32()
+    // ctxIdxInc of the first bin (9-23) and of the others (9-24).
+    let one = 1u32
+    let more = 5u32
+    let top = if cat == CHROMA_DC { 8u32 } else { 9u32 }
+    while map != 0 {
+        let position = scan[(first + at - map.trailing_zeros().to_u32()).to_u64()].to_u32()
+        map &= map - 1
+        let v = 1u32
+        c.refill(s.c.data)
+        if c.bin(mut s.ctx[((abs + one) & 1023).to_u64()]) == 0 {
+            one = if one - 1 < 3 { one + 1 } else { one }
+        } else {
+            v = 2
+            let ctx = ((abs + more) & 1023).to_u64()
+            let state = s.ctx[ctx]
+            while v < 15 {
+                c.refill(s.c.data)
+                if c.bin(mut state) == 0 { break }
+                v += 1
+            }
+            s.ctx[ctx] = state
+            if v == 15 { v = std.num.min(15 + escape(mut c, s.c.data, 0), MAX_LEVEL) }
+            one = 0
+            more = if more < top { more + 1 } else { more }
+        }
+        let sign = -c.bypass().to_i32()
+        levels.push(pack_level((v.to_i32() ^ sign) - sign, position))
+    }
+    s.c.core = c
+    count
+}
+
+/// The largest magnitude `pack_level` keeps.
+const MAX_LEVEL: u32 = 0x1fffff
+
+/// `Min(levelListIdx / NumC8x8, 2)` (9-22), for NumC8x8 1 and 2.
+const CHROMA_DC_420: [u8; 64] = [0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+const CHROMA_DC_422: [u8; 64] = [0, 0, 1, 1, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// Decodes the significant and last flags of `n + 1` coefficients. Returns a map of the nonzero ones
+/// and the level list index of the last: bit `i` of the map stands for the index `i` below that.
+/// `mapped` is a constant: contexts come from `sig_inc` and `last_inc` instead of the index itself.
+@inline(always) @overflow(wrap)
+priv fn significance(
+    mut c: transfuse.bits.Core, data: [u8], mut ctx: [u8; 1024], sig: u32, end: u32, n: u32,
+    masked: bool, mapped: bool, sig_inc: [u8; 64], last_inc: [u8; 64]
+) -> (u64, u32) {
+    let map = 0u64
+    let k = 0u32
+    while k < n {
+        c.refill(data)
+        let at = if mapped { sig_inc[(k & 63).to_u64()].to_u32() } else { k }
+        let bin = c.bin(mut ctx[((sig + at) & 1023).to_u64()])
+        map = (map << 1) | bin.to_u64()
+        let to = if mapped { last_inc[(k & 63).to_u64()].to_u32() } else { k }
+        if masked {
+            if c.bin_if(mut ctx[((end + to) & 1023).to_u64()], bin) != 0 { return (map, k) }
+        } else if bin != 0 {
+            if c.bin(mut ctx[((end + to) & 1023).to_u64()]) != 0 { return (map, k) }
+        }
+        k += 1
+    }
+    ((map << 1) | 1, n)
+}

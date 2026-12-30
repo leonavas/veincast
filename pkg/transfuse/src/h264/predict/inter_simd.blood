@@ -1,0 +1,113 @@
+namespace transfuse.h264
+
+/// Samples from one row to the next where a macroblock's prediction has a buffer to itself.
+pub const PRED_STRIDE: u64 = STRIDE
+
+/// Where a prediction goes. Rows are `row` apart, and `mix` averages it with what is there. `deep` means more than 8 bits.
+@derive(Copy)
+priv struct Onto { row: u64, h: u64, max: i16, deep: bool, mix: bool }
+
+/// Six (or fewer) equally long views of a block's source, one filter tap apart, so a row needs one
+/// bounds check for all taps.
+struct Taps { a: [i16], b: [i16], c: [i16], d: [i16], e: [i16], f: [i16] }
+
+/// Subtracted from `b1` and `h1` above 8 bits so that they fit 16 bits up to 10: a multiple of 32.
+priv const BIAS: i16 = 16384
+
+/// (8-241) without rounding, less `BIAS` if `deep`.
+@inline(always) @overflow(wrap)
+priv fn six(a: simd<i16, 16>, b: simd<i16, 16>, c: simd<i16, 16>, d: simd<i16, 16>, e: simd<i16, 16>, f: simd<i16, 16>, deep: bool) -> simd<i16, 16> {
+    let v = a + f + (((c + d) << transfuse.mc.splat16(2)) - (b + e)) * transfuse.mc.splat16(5)
+    if deep { v - transfuse.mc.splat16(BIAS) } else { v }
+}
+
+@inline(always)
+fn Taps.sum(t: Taps, at: u64, deep: bool) -> simd<i16, 16> {
+    six(transfuse.mc.load16(t.a, at), transfuse.mc.load16(t.b, at), transfuse.mc.load16(t.c, at), transfuse.mc.load16(t.d, at), transfuse.mc.load16(t.e, at), transfuse.mc.load16(t.f, at), deep)
+}
+
+/// `b` from `b1` (8-243).
+@inline(always) @overflow(wrap)
+fn round5(sum: simd<i16, 16>, deep: bool, max: i16) -> simd<i16, 16> {
+    let v = (sum + transfuse.mc.splat16(16)) >> transfuse.mc.splat16(5)
+    if deep { transfuse.mc.clamp16(v, -512, max - 512) + transfuse.mc.splat16(512) } else { transfuse.mc.clamp16(v, 0, max) }
+}
+
+/// Writes the first `w` lanes, 2, 4, 8 or 16, to `d`, which is as long; with `mix`, their average with
+/// what is there.
+@inline(always)
+priv fn emit(v: simd<i16, 16>, mut d: [i16], w: u64, mix: bool) {
+    let out = if mix { transfuse.mc.mean16(v, fetch(d, w)) } else { v }
+    if w == 16 { std.simd.i16x16.store_slice(out, mut d, 0) }
+    else if w == 8 { std.simd.i16x8.store_slice(transfuse.mc.low8(out), mut d, 0) }
+    else { set_part(mut d, transfuse.mc.low8(out)) }
+}
+
+/// The samples of `d`, 2, 4, 8 or 16, then anything.
+@inline(always)
+priv fn fetch(d: [i16], w: u64) -> simd<i16, 16> {
+    if w == 16 { return transfuse.mc.load16(d, 0) }
+    let x = if w == 8 { std.simd.i16x8.load_slice(d, 0) } else { part8(d) }
+    transfuse.mc.join8(x, x)
+}
+
+@inline(always)
+fn Taps.centre(m: Taps, i: u64, deep: bool, max: i16) -> simd<i16, 16> {
+    half_between(transfuse.mc.load16(m.a, i), transfuse.mc.load16(m.b, i), transfuse.mc.load16(m.c, i), transfuse.mc.load16(m.d, i), transfuse.mc.load16(m.e, i), transfuse.mc.load16(m.f, i), deep, max)
+}
+
+/// `j` (8-247) from `b1` or `h1` of six rows or columns, in 16 bits unless `deep`. With `a`, `b`, `c` the sums of the outer,
+/// second and inner pairs, `(a - 5b + 20c + 512) >> 10 == (((((a - b) >> 2) - b + c) >> 2) + c + 32) >> 6`, because nested
+/// floors join. Only the second `+ c` can pass 16 bits, and only where the sample clips anyway.
+@inline(always) @overflow(wrap)
+fn half_between(r0: simd<i16, 16>, r1: simd<i16, 16>, r2: simd<i16, 16>, r3: simd<i16, 16>, r4: simd<i16, 16>, r5: simd<i16, 16>, deep: bool, max: i16) -> simd<i16, 16> {
+    if deep { return centre_deep(r0, r1, r2, r3, r4, r5, max) }
+    let a = r0 + r5
+    let b = r1 + r4
+    let c = r2 + r3
+    let v = std.simd.i16x16.sat_add(((a - b) >> transfuse.mc.splat16(2)) - b, c)
+    transfuse.mc.clamp16(((v >> transfuse.mc.splat16(2)) + c + transfuse.mc.splat16(32)) >> transfuse.mc.splat16(6), 0, 255)
+}
+
+/// `j` from sums less `BIAS`, which the taps multiply by 32 in all.
+@inline(always) @overflow(wrap)
+priv fn centre_deep(a: simd<i16, 16>, b: simd<i16, 16>, c: simd<i16, 16>, d: simd<i16, 16>, e: simd<i16, 16>, f: simd<i16, 16>, max: i16) -> simd<i16, 16> {
+    let first = transfuse.mc.pairs(1, -5)
+    let inner = transfuse.mc.pairs(20, 20)
+    let last = transfuse.mc.pairs(-5, 1)
+    let round = std.simd.i32x8.splat(512 + 32 * 16384)
+    let shift = std.simd.i32x8.splat(10)
+    let low = std.simd.i16x16.madd(transfuse.mc.zip_low(a, b), first) + std.simd.i16x16.madd(transfuse.mc.zip_low(c, d), inner) + std.simd.i16x16.madd(transfuse.mc.zip_low(e, f), last)
+    let high = std.simd.i16x16.madd(transfuse.mc.zip_high(a, b), first) + std.simd.i16x16.madd(transfuse.mc.zip_high(c, d), inner) + std.simd.i16x16.madd(transfuse.mc.zip_high(e, f), last)
+    transfuse.mc.clamp16(transfuse.mc.pack((low + round) >> shift, (high + round) >> shift), 0, max)
+}
+
+/// Writes the first `w` lanes of each half, 2, 4 or 8, to the start of `d` and `gap` later; with
+/// `mix`, their average with what is there.
+@inline(always) @overflow(wrap)
+priv fn emit_pair(new: simd<i16, 16>, mut d: [i16], gap: u64, w: u64, mix: bool) {
+    if w == 8 {
+        let v = if mix { transfuse.mc.mean16(new, transfuse.mc.join8(std.simd.i16x8.load_slice(d, 0), std.simd.i16x8.load_slice(d, gap))) } else { new }
+        std.simd.i16x8.store_slice(transfuse.mc.low8(v), mut d, 0)
+        std.simd.i16x8.store_slice(transfuse.mc.high8(v), mut d, gap)
+        return
+    }
+    let v = if mix { transfuse.mc.mean16(new, transfuse.mc.join8(part8(d[0..w]), part8(d[gap..gap + w]))) } else { new }
+    set_part(mut d[0..w], transfuse.mc.low8(v))
+    set_part(mut d[gap..gap + w], transfuse.mc.high8(v))
+}
+
+/// The two or four samples of `d`, then zeros.
+@inline(always)
+priv fn part8(d: [i16]) -> simd<i16, 8> {
+    let z = 0i16
+    if d.len() == 4 { std.simd.i16x8.from_array([d[0], d[1], d[2], d[3], z, z, z, z]) } else { std.simd.i16x8.from_array([d[0], d[1], z, z, z, z, z, z]) }
+}
+
+/// Stores the first two or four lanes in `d`.
+@inline(always)
+priv fn set_part(mut d: [i16], v: simd<i16, 8>) {
+    let x = v.to_array()
+    d[0] = x[0]; d[1] = x[1]
+    if d.len() == 4 { d[2] = x[2]; d[3] = x[3] }
+}

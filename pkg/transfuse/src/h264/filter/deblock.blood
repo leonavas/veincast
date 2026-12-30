@@ -1,0 +1,461 @@
+// Kernel: `DeblockContext.filter_span` runs the loop filter of 8.7, sixteen samples along an edge at a time.
+// Reference: src/h264/filter/deblock_tests.blood#deblock_spec
+// Test: src/h264/filter/deblock_tests.blood#deblocking matches the equations of 8.7 for every format
+namespace transfuse.h264
+
+/// Everything the deblocking of one picture reads. Rows that aren't filtered yet may be missing from `syntax`.
+pub struct DeblockContext {
+    pub layout: view transfuse.media.Layout
+    pub target: RefPic
+    /// By `pps_id`, as they were when the picture's slices were parsed.
+    pub pps: [Option<Pps>]
+    pub slices: [Slice]
+    pub syntax: view PictureSyntax
+    /// Motion of the frame this picture is or belongs to.
+    pub motion: view Motion
+}
+
+/// Whether a picture's rows are of macroblock pairs.
+fn has_pairs(slices: [Slice]) -> bool { slices.len() > 0 && slices[0].header.mbaff }
+
+/// The picture being filtered: a frame, or the rows of one field.
+@derive(Copy)
+struct FilterGrid {
+    format: transfuse.media.Format
+    field: bool
+    wide: u64
+    high: u64
+    /// This picture's first macroblock in its frame's `Motion`.
+    first_mb: u64
+}
+
+@overflow(wrap)
+fn FilterGrid.of(c: DeblockContext) -> FilterGrid {
+    let f = c.layout.format
+    let field = !(c.target.structure is .Frame)
+    let bottom = c.target.structure is .Bottom
+    let wide = f.width / 16
+    let high = if field { f.height / 32 } else { f.height / 16 }
+    FilterGrid {
+        format: f, field, wide, high,
+        first_mb: if bottom { wide * high } else { 0 },
+    }
+}
+
+/// The lines of a frame's plane that belong to a picture of structure `s`.
+@inline(always)
+fn field_plane(p: transfuse.media.Plane, s: Structure) -> transfuse.media.Plane { if s is .Frame { p } else { p.field(s is .Bottom) } }
+
+/// `field_plane` for every plane.
+fn field_planes(planes: [transfuse.media.Plane; 3], s: Structure) -> [transfuse.media.Plane; 3] {
+    [field_plane(planes[0], s), field_plane(planes[1], s), field_plane(planes[2], s)]
+}
+
+/// The filter parameters of one slice.
+@derive(Copy)
+priv struct FilterRule { mode: u32, a: i32, b: i32, chroma_offset: [i32; 2] }
+
+priv fn rules_of(c: DeblockContext) -> Vec<FilterRule> {
+    let out = Vec.with_capacity<FilterRule>(c.slices.len())
+    for s in c.slices {
+        let id = s.header.pps_id.to_u64()
+        let offset = [0i32; 2]
+        if id < c.pps.len() {
+            if c.pps[id] is .Some(p) { offset = p.chroma_qp_offset }
+        }
+        out.push(FilterRule { mode: s.header.deblock_mode, a: s.header.alpha_offset, b: s.header.beta_offset, chroma_offset: offset })
+    }
+    out
+}
+
+/// Where filtered samples go. The bottom lines of a row aren't final before the row below, whose samples are in another
+/// buffer, has filtered its top edges, so it finds and changes them here.
+struct Finished {
+    canvas: view transfuse.media.Canvas
+    /// Those of the canvas that take the picture's, with the lines of its field.
+    planes: [transfuse.media.Plane; 3]
+    /// How many macroblocks or pairs of row `r` are filtered and here, at `r * PROGRESS_STEP`. The last eight samples
+    /// of the last one, which its right neighbour changes, aren't yet.
+    progress: [std.sync.Atomic<u64>]
+}
+
+/// Keeps the counters of neighbouring rows out of each other's cache lines.
+const PROGRESS_STEP: u64 = 16
+
+/// Waits until `need` macroblocks of a row are done.
+@inline
+fn wait_for(progress: [std.sync.Atomic<u64>], row: u64, need: u64) { transfuse.pipeline.wait_for(progress, row * PROGRESS_STEP, need) }
+
+/// A picture on its way through `DeblockContext.filter_row`, and what that works with. It serves for any number of pictures.
+pub struct DeblockLines { canvas: Option<transfuse.media.Canvas>, progress: Vec<std.sync.Atomic<u64>>, span: Vec<SpanBuffer> }
+
+pub fn DeblockLines.new() -> DeblockLines { DeblockLines { canvas: .None, progress: [], span: [] } }
+
+/// Prepares the counters of `high` rows for a new picture.
+fn reset_progress(mut progress: Vec<std.sync.Atomic<u64>>, high: u64) {
+    if progress.len() != high * PROGRESS_STEP { progress = std.Vec.zeroed_atomic_u64(high * PROGRESS_STEP) }
+    transfuse.pipeline.clear_counts(progress)
+}
+
+/// Stores macroblocks or pairs `from..to` of row `y`, which are a span, and the held samples of the span before. Holds
+/// back their own unless the row ends there.
+@overflow(wrap)
+fn Finished.store(f: Finished, s: [i16; 15360], k: Shape, y: u64, from: u64, to: u64, wide: u64) {
+    for p in 0..k.planes {
+        let w = k.width[p]
+        let before = if from == 0 { 0 } else { HELD }
+        let count = (to - from) * w + before - (if to == wide { 0 } else { HELD })
+        let stride = f.planes[p].stride
+        let line = f.planes[p].at + y * k.height[p] * stride + from * w - before
+        f.canvas.put_lines(line, stride, s[SPAN_AT[p] - before..], count, SPAN_ROW, k.height[p])
+    }
+    f.progress[y * PROGRESS_STEP].store(to, .Release)
+}
+
+/// The lines over a macroblock or pair in a canvas, by plane: `at` is where its own first sample goes.
+@derive(Copy)
+struct Over { canvas: view transfuse.media.Canvas, at: [u64; 3], stride: [u64; 3] }
+
+/// Waits until row `y - 1` is finished over macroblock or pair `x`.
+@overflow(wrap)
+fn Finished.over(f: Finished, g: FilterGrid, x: u64, y: u64, high: u64) -> Over {
+    wait_for(f.progress, y - 1, std.num.min(x + 2, g.wide))
+    let w = 16u64 >> g.format.chroma.shift_x()
+    let h = high >> g.format.chroma.shift_y()
+    let p = f.planes
+    Over {
+        canvas: f.canvas, stride: [p[0].stride, p[1].stride, p[2].stride],
+        at: [p[0].at + y * high * p[0].stride + 16 * x, p[1].at + y * h * p[1].stride + w * x, p[2].at + y * h * p[2].stride + w * x],
+    }
+}
+
+/// Where the samples of one macroblock row lie in its chunk of the picture buffer.
+@derive(Copy)
+pub struct RowGeometry {
+    /// Buffer rows per chunk.
+    pub rows: u64
+    /// Each plane's first sample in the chunk, and its samples per row.
+    pub at: [u64; 3]
+    pub stride: [u64; 3]
+}
+
+/// A field is the same buffer with twice the stride, so its chunks cover twice the rows and hold the
+/// other field's lines too. In an MBAFF frame a row is one of macroblock pairs.
+pub fn RowGeometry.of(l: transfuse.media.Layout, structure: Structure, mbaff: bool) -> RowGeometry {
+    let base = transfuse.media.LEAD_ROWS * l.row
+    let g = RowGeometry { rows: 16, at: [0; 3], stride: [0; 3] }
+    for p in 0..3u64 {
+        let step = l.planes[p].stride
+        g.at[p] = l.planes[p].at - base + (if structure is .Bottom { step } else { 0 })
+        g.stride[p] = if structure is .Frame { step } else { 2 * step }
+    }
+    if mbaff || !(structure is .Frame) { g.rows = 32 }
+    g
+}
+
+/// How many of the last luma lines of a macroblock row, or of a pair of them, the row below may still change.
+pub fn held_lines(pairs: bool) -> u64 { if pairs { 8 } else { 4 } }
+
+/// Applies the deblocking filter (8.7) to row `y` of macroblocks or pairs, reconstructed in `row`. Rows come in order, those
+/// of a picture one after another. Puts lines into `out`, the whole picture, once they are final: all but `held_lines` of
+/// the row, and those the row above still held. For a field these are only the lines of its parity.
+@overflow(wrap)
+pub fn DeblockContext.filter_row(c: DeblockContext, mut lines: DeblockLines, y: u64, row: [i16], mut out: [i16]) {
+    let g = FilterGrid.of(c)
+    let pairs = has_pairs(c.slices)
+    let high = if pairs { g.high / 2 } else { g.high }
+    let rows = RowGeometry.of(c.layout, c.target.structure, pairs)
+    let k = Shape.of_span(g.format, pairs)
+    if y == 0 {
+        reset_progress(mut lines.progress, high)
+        let fits = if lines.canvas is .Some(k) { k.layout.format == c.layout.format } else { false }
+        if !fits { lines.canvas = .Some(transfuse.media.Canvas.new(c.layout.format)) }
+        if lines.span.is_empty() { lines.span.push(SpanBuffer.new()) }
+    }
+    let .Some(canvas) = lines.canvas else { return }
+    let filters = has_work(c, g, g.wide * (if pairs { 2 * (y + 1) } else { y + 1 }))
+    let rules = rules_of(c)
+    let done = Finished { canvas, planes: field_planes(canvas.planes, c.target.structure), progress: lines.progress }
+    let x = 0u64
+    while x < g.wide {
+        let end = std.num.min(x + SPAN, g.wide)
+        for p in 0..k.planes {
+            let w = k.width[p]
+            for l in 0..k.height[p] {
+                let at = rows.at[p] + l * rows.stride[p]
+                let _ = std.slice.copy_from(mut lines.span[0].samples[SPAN_AT[p] + l * SPAN_ROW..SPAN_AT[p] + l * SPAN_ROW + (end - x) * w], row[at + x * w..at + end * w])
+            }
+        }
+        if filters { c.filter_span(g, rules, y, x, end, mut lines.span[0].samples, done) }
+        done.store(lines.span[0].samples, k, y, x, end, g.wide)
+        lines.span[0].advance(k, end - x)
+        x = end
+    }
+    let planes = field_planes(c.layout.planes, c.target.structure)
+    for p in 0..k.planes {
+        let h = k.height[p]
+        let held = held_lines(pairs) * h / k.height[0]
+        for l in (if y == 0 { 0 } else { y * h - held })..(if y + 1 == high { high * h } else { (y + 1) * h - held }) {
+            let from = done.planes[p].at + l * done.planes[p].stride
+            let to = planes[p].at + l * planes[p].stride
+            for x in 0..g.wide * k.width[p] / 8 { std.simd.i16x8.store_slice(canvas.eight(from + 8 * x), mut out, to + 8 * x) }
+        }
+    }
+}
+
+/// Filters macroblocks or pairs `from..to` of row `y`, which are the span in `s`. Their top edges change the row above
+/// in `done`, so rows must start in order.
+@overflow(wrap)
+fn DeblockContext.filter_span(c: DeblockContext, g: FilterGrid, rules: [FilterRule], y: u64, from: u64, to: u64, mut s: [i16; 15360], done: Finished) {
+    let pairs = has_pairs(c.slices)
+    let w = 16u64 >> g.format.chroma.shift_x()
+    for x in from..to {
+        let i = x - from
+        let at = [SPAN_AT[0] + 16 * i, SPAN_AT[1] + w * i, SPAN_AT[2] + w * i]
+        if pairs { filter_pair(c, g, rules, x, y, mut s, at, done) } else { filter_mb(c, g, rules, x, y, mut s, at, done) }
+    }
+}
+
+/// Whether any slice asks for filtering and the data of the first `count` macroblocks is all there.
+@overflow(wrap)
+fn has_work(c: DeblockContext, g: FilterGrid, count: u64) -> bool {
+    let end = g.first_mb + count
+    if c.syntax.mbs.len() < count { return false }
+    for l in 0..2u64 {
+        if c.motion.mvs[l].len() < end * 16 || c.motion.pics[l].len() < end * 4 { return false }
+    }
+    for s in c.slices { if s.header.deblock_mode != 1 { return true } }
+    false
+}
+
+/// Average quantizers of a macroblock's edges in one plane.
+@derive(Copy)
+struct EdgeQps { left: i32, up: i32, inner: i32 }
+
+/// Filters the edges macroblock `(x, y)` controls. `at` is where it is in `s`.
+@inline @overflow(wrap)
+priv fn filter_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64, y: u64, mut s: [i16; 15360], at: [u64; 3], done: Finished) {
+    let mbs: [Mb] = c.syntax.mbs
+    let addr = y * g.wide + x
+    let slice = mbs[addr].slice.to_u64()
+    if mbs[addr].kind is .Missing || slice >= rules.len() { return }
+    let rule = rules[slice]
+    if rule.mode == 1 { return }
+    let left = if x > 0 && edge_usable(mbs, addr - 1, slice, rule.mode, rules.len()) { addr - 1 } else { addr }
+    let up = if y > 0 && edge_usable(mbs, addr - g.wide, slice, rule.mode, rules.len()) { addr - g.wide } else { addr }
+    let bs = strengths(c, g, addr, left, up)
+    if !bs.some { return }
+    let over = if bs.h[0] != 0 { Option.Some(done.over(g, x, y, 16)) } else { Option<Over>.None }
+
+    let whole = mbs[addr].transform8
+    let qp = mbs[addr].qp.to_i32()
+    let qp_left = mbs[left].qp.to_i32()
+    let qp_up = mbs[up].qp.to_i32()
+    let luma = EdgeQps { left: (qp + qp_left + 1) >> 1, up: (qp + qp_up + 1) >> 1, inner: qp }
+    luma_edges(mut s, at[0], SPAN_ROW, bs, whole, luma, rule, g.format.luma_bits, over, 0)
+    if g.format.chroma is .Mono { return }
+
+    // Each side of an edge maps its own luma QP to chroma before averaging.
+    let rule_left = rules[mbs[left].slice.to_u64()]
+    let rule_up = rules[mbs[up].slice.to_u64()]
+    let qps = [luma; 2]
+    for p in 0..2u64 {
+        let q = chroma_qpc(qp, rule.chroma_offset[p], g.format.chroma_bits)
+        let ql = chroma_qpc(qp_left, rule_left.chroma_offset[p], g.format.chroma_bits)
+        let qu = chroma_qpc(qp_up, rule_up.chroma_offset[p], g.format.chroma_bits)
+        qps[p] = EdgeQps { left: (q + ql + 1) >> 1, up: (q + qu + 1) >> 1, inner: q }
+    }
+    if g.format.chroma is .C444 {
+        for p in 0..2u64 { luma_edges(mut s, at[p + 1], SPAN_ROW, bs, whole, qps[p], rule, g.format.chroma_bits, over, p + 1) }
+        return
+    }
+    chroma_edges(mut s, at[1], at[2], SPAN_ROW, bs, qps, rule, g.format.chroma is .C422, g.format.chroma_bits, over)
+}
+
+/// Whether the edge towards neighbour `at` is filtered.
+@inline(always)
+priv fn edge_usable(mbs: [Mb], at: u64, slice: u64, mode: u32, slices: u64) -> bool {
+    let s = mbs[at].slice.to_u64()
+    !(mbs[at].kind is .Missing) && s < slices && (mode != 2 || s == slice)
+}
+
+/// bS of a macroblock's edges (8.7.2.1), one byte per four luma samples, first sample lowest.
+/// `v[e]` is the vertical edge at luma column `4 * e` and `h[e]` the horizontal one at row `4 * e`.
+/// `some` is false only if all are 0.
+@derive(Copy)
+priv struct Strengths { v: [u32; 4], h: [u32; 4], some: bool }
+
+priv const ALL3: u32 = 0x0303_0303
+priv const ALL4: u32 = 0x0404_0404
+
+/// `left` and `up` are the neighbours' addresses, or `addr` itself for an edge that isn't filtered.
+@inline @overflow(wrap)
+priv fn strengths(c: DeblockContext, g: FilterGrid, addr: u64, left: u64, up: u64) -> Strengths {
+    let mbs: [Mb] = c.syntax.mbs
+    let top_intra = if g.field { ALL3 } else { ALL4 }
+    if mbs[addr].filters_as_intra() {
+        return Strengths {
+            v: [if left == addr { 0 } else { ALL4 }, ALL3, ALL3, ALL3],
+            h: [if up == addr { 0 } else { top_intra }, ALL3, ALL3, ALL3], some: true,
+        }
+    }
+    // Raster bitmaps: does the block, or the one before it across the edge, have coefficients?
+    let own = mbs[addr].coded.to_u32()
+    let coded_v = own | ((own << 1) & 0xeeee) | ((mbs[left].coded.to_u32() >> 3) & 0x1111)
+    let coded_h = own | ((own << 4) & 0xfff0) | (mbs[up].coded.to_u32() >> 12)
+    let moved = moved_blocks(c.motion, g, addr, left, up)
+    let out = Strengths { v: [0; 4], h: [0; 4], some: (coded_v | coded_h | moved.v | moved.h) != 0 }
+    if out.some {
+        for e in 0..4u32 {
+            let i = e.to_u64()
+            out.v[i] = pack_strengths(column_bits(coded_v, e), column_bits(moved.v, e))
+            out.h[i] = pack_strengths((coded_h >> (4 * e)) & 15, (moved.h >> (4 * e)) & 15)
+        }
+    }
+    if left == addr { out.v[0] = 0 } else if mbs[left].filters_as_intra() { out.v[0] = ALL4; out.some = true }
+    if up == addr { out.h[0] = 0 } else if mbs[up].filters_as_intra() { out.h[0] = top_intra; out.some = true }
+    out
+}
+
+/// Bits `e`, `e + 4`, `e + 8` and `e + 12` of a raster bitmap as a nibble.
+@inline(always) @overflow(wrap)
+priv fn column_bits(m: u32, e: u32) -> u32 { ((((m >> e) & 0x1111) * 0x1248) >> 12) & 15 }
+
+/// A nibble as four bytes of 0 or 1.
+@inline(always) @overflow(wrap)
+priv fn spread_nibble(n: u32) -> u32 { (n * 0x0020_4081) & 0x0101_0101 }
+
+@inline(always) @overflow(wrap)
+priv fn pack_strengths(coded: u32, moved: u32) -> u32 { (spread_nibble(coded) << 1) | spread_nibble(moved & ~coded) }
+
+/// Raster bitmaps: bS is at least 1 between a 4x4 block and the one to its left (`v`) or above (`h`).
+@derive(Copy)
+priv struct MovedBlocks { v: u32, h: u32 }
+
+/// The vectors of one macroblock in one list, two rows of blocks to a vector.
+@derive(Copy)
+priv struct MvRows { a: simd<i16, 16>, b: simd<i16, 16> }
+
+@inline(always) @overflow(wrap)
+priv fn load_mvs(mvs: [Mv], mb: u64) -> MvRows {
+    let m = mvs[mb * 16..mb * 16 + 16]
+    MvRows {
+        a: std.simd.i16x16.from_array([m[0].x, m[0].y, m[1].x, m[1].y, m[2].x, m[2].y, m[3].x, m[3].y, m[4].x, m[4].y, m[5].x, m[5].y, m[6].x, m[6].y, m[7].x, m[7].y]),
+        b: std.simd.i16x16.from_array([m[8].x, m[8].y, m[9].x, m[9].y, m[10].x, m[10].y, m[11].x, m[11].y, m[12].x, m[12].y, m[13].x, m[13].y, m[14].x, m[14].y, m[15].x, m[15].y]),
+    }
+}
+
+/// Each block's left neighbour, for two rows of `own` with `left` beside them. Whole vectors as lanes
+/// keep LLVM from taking the loads of `load_mvs` apart.
+@inline(always)
+priv fn mvs_left(own: simd<i16, 16>, left: simd<i16, 16>) -> simd<i16, 16> {
+    let o = pairs_of(own).to_array(); let l = pairs_of(left).to_array()
+    of_pairs(std.simd.i32x8.from_array([l[3], o[0], o[1], o[2], l[7], o[4], o[5], o[6]]))
+}
+
+/// The last row of `above`, then the first of `own`.
+@inline(always)
+priv fn mvs_above(own: simd<i16, 16>, above: simd<i16, 16>) -> simd<i16, 16> {
+    let o = pairs_of(own).to_array(); let u = pairs_of(above).to_array()
+    of_pairs(std.simd.i32x8.from_array([u[4], u[5], u[6], u[7], o[0], o[1], o[2], o[3]]))
+}
+
+/// The same for whole macroblocks.
+@inline(always)
+priv fn MvRows.lefts(own: MvRows, left: MvRows) -> MvRows { MvRows { a: mvs_left(own.a, left.a), b: mvs_left(own.b, left.b) } }
+@inline(always)
+priv fn MvRows.aboves(own: MvRows, up: MvRows) -> MvRows { MvRows { a: mvs_above(own.a, up.b), b: mvs_above(own.b, own.a) } }
+
+/// A raster bitmap of the blocks where `a` and `b` or `c` and `d` are too far apart, given the
+/// largest difference to let pass.
+@inline(always) @overflow(wrap)
+priv fn far_blocks(a: MvRows, b: MvRows, c: MvRows, d: MvRows, most: simd<i16, 16>) -> u32 {
+    let m = ((gap16(a.a, b.a) > most) | (gap16(c.a, d.a) > most)).bitmask()
+        | (((gap16(a.b, b.b) > most) | (gap16(c.b, d.b) > most)).bitmask() << 16)
+    let m = (m | (m >> 1)) & 0x5555_5555
+    m = (m | (m >> 1)) & 0x3333_3333
+    m = (m | (m >> 2)) & 0x0f0f_0f0f
+    m = (m | (m >> 4)) & 0x00ff_00ff
+    (m | (m >> 8)) & 0xffff
+}
+
+/// `mask` where the reference pictures `a` differ from `b`.
+@inline(always)
+priv fn unlike(a: [i32; 2], b: [i32; 2], mask: u32) -> u32 { if ((a[0] ^ b[0]) | (a[1] ^ b[1])) != 0 { mask } else { 0 } }
+
+@inline(always)
+priv fn swapped(a: [i32; 2]) -> [i32; 2] { [a[1], a[0]] }
+
+@inline(always) @overflow(wrap)
+priv fn is_near(a: Mv, b: Mv, most_y: i32) -> bool {
+    let x = a.x.to_i32() - b.x.to_i32()
+    let y = a.y.to_i32() - b.y.to_i32()
+    x <= 3 && x >= -3 && y <= most_y && y >= -most_y
+}
+
+/// bS is at least 1 between two macroblocks that have one motion each.
+@inline(always) @overflow(wrap)
+priv fn moved_apart(m: Motion, g: FilterGrid, a: u64, b: u64) -> bool {
+    if a == b { return false }
+    // A field's rows are two frame rows apart.
+    let most: i32 = if g.field { 1 } else { 3 }
+    let pa = [m.pics[0][a * 4], m.pics[1][a * 4]]
+    let pb = [m.pics[0][b * 4], m.pics[1][b * 4]]
+    let va = [m.mvs[0][a * 16], m.mvs[1][a * 16]]
+    let vb = [m.mvs[0][b * 16], m.mvs[1][b * 16]]
+    // The two sides may name the same pictures through opposite lists.
+    !(pa == pb && is_near(va[0], vb[0], most) && is_near(va[1], vb[1], most)) && !(pa == swapped(pb) && is_near(va[0], vb[1], most) && is_near(va[1], vb[0], most))
+}
+
+@inline(never) @overflow(wrap)
+priv fn moved_blocks(m: Motion, g: FilterGrid, addr: u64, left: u64, up: u64) -> MovedBlocks {
+    let own = g.first_mb + addr
+    let beside = g.first_mb + left
+    let over = g.first_mb + up
+    if m.is_whole(own) && m.is_whole(beside) && m.is_whole(over) {
+        return MovedBlocks { v: if moved_apart(m, g, own, beside) { 0x1111 } else { 0 }, h: if moved_apart(m, g, own, over) { 0x000f } else { 0 } }
+    }
+    let p0: [i32] = m.pics[0]
+    let p1: [i32] = m.pics[1]
+    let o0 = p0[own * 4..own * 4 + 4]
+    let o1 = p1[own * 4..own * 4 + 4]
+    let q = [[o0[0], o1[0]], [o0[1], o1[1]], [o0[2], o1[2]], [o0[3], o1[3]]]
+    let l = [[p0[beside * 4 + 1], p1[beside * 4 + 1]], [p0[beside * 4 + 3], p1[beside * 4 + 3]]]
+    let u = [[p0[over * 4 + 2], p1[over * 4 + 2]], [p0[over * 4 + 3], p1[over * 4 + 3]]]
+    // A field's rows are two frame rows apart.
+    let most_y: i16 = if g.field { 1 } else { 3 }
+    let most = std.simd.i16x16.from_array([3, most_y, 3, most_y, 3, most_y, 3, most_y, 3, most_y, 3, most_y, 3, most_y, 3, most_y])
+
+    let mine0 = load_mvs(m.mvs[0], own)
+    let left0 = mine0.lefts(load_mvs(m.mvs[0], beside))
+    let up0 = mine0.aboves(load_mvs(m.mvs[0], over))
+    let out = MovedBlocks {
+        v: unlike(q[0], l[0], 0x0011) | unlike(q[1], q[0], 0x0044) | unlike(q[2], l[1], 0x1100) | unlike(q[3], q[2], 0x4400),
+        h: unlike(q[0], u[0], 0x0003) | unlike(q[1], u[1], 0x000c) | unlike(q[2], q[0], 0x0300) | unlike(q[3], q[1], 0x0c00),
+    }
+    // Reference -1 in list 1 all round, as in P slices.
+    if (o1[0] & o1[1] & o1[2] & o1[3] & l[0][1] & l[1][1] & u[0][1] & u[1][1]) == -1 {
+        out.v = out.v | far_blocks(mine0, left0, mine0, left0, most)
+        out.h = out.h | far_blocks(mine0, up0, mine0, up0, most)
+        return out
+    }
+    let mine1 = load_mvs(m.mvs[1], own)
+    let left1 = mine1.lefts(load_mvs(m.mvs[1], beside))
+    let up1 = mine1.aboves(load_mvs(m.mvs[1], over))
+    out.v = out.v | far_blocks(mine0, left0, mine1, left1, most)
+    out.h = out.h | far_blocks(mine0, up0, mine1, up1, most)
+    if (out.v | out.h) == 0 { return out }
+
+    // The two sides may name the same pictures through opposite lists.
+    let within_v = unlike(q[0], swapped(q[0]), 0x0022) | unlike(q[1], swapped(q[1]), 0x0088)
+        | unlike(q[2], swapped(q[2]), 0x2200) | unlike(q[3], swapped(q[3]), 0x8800)
+    let within_h = unlike(q[0], swapped(q[0]), 0x0030) | unlike(q[1], swapped(q[1]), 0x00c0)
+        | unlike(q[2], swapped(q[2]), 0x3000) | unlike(q[3], swapped(q[3]), 0xc000)
+    out.v = out.v & (within_v | far_blocks(mine0, left1, mine1, left0, most)
+        | unlike(q[0], swapped(l[0]), 0x0011) | unlike(q[1], swapped(q[0]), 0x0044)
+        | unlike(q[2], swapped(l[1]), 0x1100) | unlike(q[3], swapped(q[2]), 0x4400))
+    out.h = out.h & (within_h | far_blocks(mine0, up1, mine1, up0, most)
+        | unlike(q[0], swapped(u[0]), 0x0003) | unlike(q[1], swapped(u[1]), 0x000c)
+        | unlike(q[2], swapped(q[0]), 0x0300) | unlike(q[3], swapped(q[1]), 0x0c00))
+    out
+}

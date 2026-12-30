@@ -1,0 +1,87 @@
+namespace transfuse.h264
+
+/// What the rows of one picture, or of one of its separate colour planes, share while they are drawn.
+struct Flight {
+    filters: bool
+    grid: Option<FilterGrid>
+    rules: Vec<FilterRule>
+    lines: RowLines
+    /// See `Finished`.
+    filtered: Vec<std.sync.Atomic<u64>>
+}
+
+fn Flight.new() -> Flight { Flight { filters: false, grid: .None, rules: [], lines: RowLines.new(), filtered: [] } }
+
+fn Flight.reset(mut f: Flight, c: DeblockContext) {
+    let g = FilterGrid.of(c)
+    f.filters = has_work(c, g, g.wide * g.high)
+    f.rules = rules_of(c)
+    reset_progress(mut f.filtered, g.high)
+    f.lines.reset(c.syntax.mbs_wide, c.syntax.mbs_high, c.layout.format.chroma)
+    f.grid = .Some(move g)
+}
+
+/// Rows of macroblocks, or of pairs.
+fn row_count(p: PictureSyntax, mbaff: bool) -> u64 { if mbaff { p.mbs_high / 2 } else { p.mbs_high } }
+
+/// Raises `needs` to how many lines of each field of its sources each row may read.
+@overflow(wrap)
+fn need_lines(m: Motion, target: RefPic, sps: Sps, mbaff: bool, mut needs: [u64]) {
+    let wide = if mbaff { 2 * sps.mbs_wide } else { sps.mbs_wide }
+    let high = (sps.mbs_high * 16).to_i32()
+    for y in 0..needs.len() {
+        let from = Motion.first_mb(target, sps) + y * wide
+        // The lowest vector of frame macroblocks and of field macroblocks.
+        let low = [-0x8000i16; 2]
+        for l in 0..2u64 {
+            if !mbaff {
+                let t = low[0]
+                for v in m.mvs[l][from * 16..(from + wide) * 16] { t = std.num.max(t, v.y) }
+                low[0] = t
+                continue
+            }
+            for mb in from..from + wide {
+                let k: u64 = if m.field[mb] { 1 } else { 0 }
+                for v in m.mvs[l][mb * 16..mb * 16 + 16] { low[k] = std.num.max(low[k], v.y) }
+            }
+        }
+        // The six-tap filter reaches three lines down, and chroma of the other parity a bit further.
+        let last = (y.to_i32() + 1) * (if mbaff { 32 } else { 16 }) + (low[0].to_i32() >> 2) + 4
+        let need = if target.structure is .Frame { std.num.clamp(last, 0, high - 1) / 2 + 1 } else { std.num.clamp(last + 1, 1, high / 2) }
+        if low[1] != -0x8000 { need = std.num.max(need, std.num.clamp((y.to_i32() + 1) * 16 + (low[1].to_i32() >> 2) + 5, 1, high / 2)) }
+        needs[y] = std.num.max(needs[y], need.to_u64())
+    }
+}
+
+/// Reconstructs and filters row `y` and puts it into plane `first_plane` of `canvas` and those after it. The row below
+/// still changes the bottom lines there. Returns how many lines of the picture are final once the rows above are in place too.
+@overflow(wrap)
+fn Flight.draw_row(f: Flight, ctx: ReconContext, y: u64, canvas: transfuse.media.Canvas, first_plane: u64, mut b: SpanBuffer) -> u64 {
+    let .Some(g) = f.grid else { return 0 }
+    let planes = canvas.planes
+    planes[0] = canvas.planes[first_plane]
+    let done = Finished { canvas, planes: field_planes(planes, ctx.target.structure), progress: f.filtered }
+    draw_spans(ctx, y, if f.filters { .Some(RowFilter { grid: g, rules: f.rules }) } else { .None }, done, mut b)
+    let high = if has_pairs(ctx.slices) { 32u64 } else { 16 }
+    (y + 1) * high - (if f.filters && y + 1 < row_count(ctx.syntax, has_pairs(ctx.slices)) { 4 } else { 0 })
+}
+
+@derive(Copy)
+struct RowFilter { grid: view FilterGrid, rules: [FilterRule] }
+
+/// Draws row `y` span by span.
+@overflow(wrap)
+fn draw_spans(ctx: ReconContext, y: u64, filter: Option<RowFilter>, done: Finished, mut b: SpanBuffer) {
+    let wide = ctx.syntax.mbs_wide
+    let k = Shape.of_span(ctx.layout.format, has_pairs(ctx.slices))
+    let c = DeblockContext { layout: ctx.layout, target: ctx.target, pps: ctx.pps, slices: ctx.slices, syntax: ctx.syntax, motion: ctx.motion }
+    let from = 0u64
+    while from < wide {
+        let to = std.num.min(from + SPAN, wide)
+        recon_span(ctx, y, from, to, mut b)
+        if filter is .Some(f) { c.filter_span(f.grid, f.rules, y, from, to, mut b.samples, done) }
+        done.store(b.samples, k, y, from, to, wide)
+        b.advance(k, to - from)
+        from = to
+    }
+}

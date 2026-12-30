@@ -1,0 +1,308 @@
+namespace transfuse.h264
+
+/// The unfiltered bottom samples each macroblock row leaves for the row below, and how far each row
+/// has come. Rows may run on different threads, so both are atomics.
+pub struct RowLines {
+    /// Four samples to a word, `words` words to a macroblock: luma, then Cb, then Cr. An MBAFF pair
+    /// leaves its last two lines, one after the other.
+    priv samples: Vec<std.sync.Atomic<u64>>
+    /// Finished macroblocks or pairs of row `r`, at `r * PROGRESS_STEP`.
+    priv progress: Vec<std.sync.Atomic<u64>>
+    priv words: u64
+}
+
+const KEPT_ROWS: u64 = transfuse.pipeline.KEPT_ROWS
+@inline(always)
+fn kept(y: u64) -> u64 { transfuse.pipeline.kept(y) }
+
+pub fn RowLines.new() -> RowLines { RowLines { samples: [], progress: [], words: 0 } }
+
+/// Prepares for a new picture.
+pub fn RowLines.reset(mut l: RowLines, mbs_wide: u64, mbs_high: u64, chroma: transfuse.media.Chroma) {
+    l.words = if chroma is .C444 { 12 } else { 8 }
+    if l.samples.len() != mbs_wide * 2 * KEPT_ROWS * l.words {
+        l.samples = std.Vec.zeroed_atomic_u64(mbs_wide * 2 * KEPT_ROWS * l.words)
+    }
+    if l.progress.len() != mbs_high * PROGRESS_STEP { l.progress = std.Vec.zeroed_atomic_u64(mbs_high * PROGRESS_STEP) }
+    transfuse.pipeline.clear_counts(l.progress)
+}
+
+/// Everything reconstruction reads. All rows of a picture share one.
+pub struct ReconContext {
+    pub layout: view transfuse.media.Layout
+    /// By id, like `scales`.
+    pub pps: [Option<Pps>]
+    pub scales: [Option<Scales>]
+    pub slices: [Slice]
+    pub syntax: view PictureSyntax
+    pub motion: view Motion
+    pub frames: [transfuse.media.Canvas]
+    /// The picture being decoded.
+    pub target: RefPic
+    /// `RowLines.reset` for this picture.
+    pub lines: view RowLines
+}
+
+/// Reconstructs macroblocks `from..to` of row `row` or, in an MBAFF frame, pairs, as a span. Waits for the row above
+/// where intra prediction needs it, so rows must start in order.
+@overflow(wrap)
+fn recon_span(ctx: ReconContext, row: u64, from: u64, to: u64, mut b: SpanBuffer) {
+    let pairs = has_pairs(ctx.slices)
+    let k = Shape.of_span(ctx.layout.format, pairs)
+    let first = (row * ctx.syntax.mbs_wide + from) * (if pairs { 2 } else { 1 })
+    let intra = from > 0 && (ctx.syntax.mbs[first].kind.is_intra() || (pairs && ctx.syntax.mbs[first + 1].kind.is_intra()))
+    if intra { b.swap_edge(k) }
+    if pairs { recon_pairs(ctx, row, from, to, mut b) } else { recon_macroblocks(ctx, row, from, to, mut b) }
+    if intra { b.swap_edge(k) }
+    if to < ctx.syntax.mbs_wide { b.keep_edge(k, to - from) }
+}
+
+/// The parameter sets a macroblock decodes with.
+@derive(Copy)
+priv struct MbTools { slice: view Slice, pps: view Pps, scales: view Scales }
+
+/// `.None` for a macroblock that no slice covered.
+@inline(always)
+priv fn ReconContext.tools(ctx: ReconContext, mb: Mb) -> Option<MbTools> {
+    let slice = mb.slice.to_u64()
+    if mb.kind is .Missing || slice >= ctx.slices.len() { return .None }
+    let id = ctx.slices[slice].header.pps_id.to_u64()
+    if id < ctx.pps.len() && id < ctx.scales.len() && ctx.pps[id] is .Some(p) && ctx.scales[id] is .Some(sc) {
+        return .Some(MbTools { slice: ctx.slices[slice], pps: p, scales: sc })
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn recon_macroblocks(ctx: ReconContext, row: u64, from: u64, to: u64, mut b: SpanBuffer) {
+    let shape = Shape.of(ctx.layout.format)
+    let wide = ctx.syntax.mbs_wide
+    let first = row * wide
+    // A bottom field's motion follows the top field's.
+    let motion_from = first + (if ctx.target.structure is .Bottom { wide * ctx.syntax.mbs_high } else { 0 })
+    let mbs = ctx.syntax.mbs[first..first + wide]
+    let above = if row > 0 { ctx.syntax.mbs[first - wide..first] } else { ctx.syntax.mbs[0..0] }
+    let below = if row + 1 < ctx.syntax.mbs_high { ctx.syntax.mbs[first + wide..first + 2 * wide] } else { ctx.syntax.mbs[0..0] }
+    let lines = ctx.lines
+    let progress: [std.sync.Atomic<u64>] = lines.progress
+    // Macroblocks up to here already hold their predictions.
+    let predicted = from
+    for x in from..to {
+        let mb: view Mb = mbs[x]
+        let place = span_target(shape, x - from)
+        let tools = ctx.tools(mb)
+        if tools is .Some(t) && mb.predicts_from_frames() {
+            if x >= predicted { predicted = x + predict_run(ctx.frames, t.slice, t.pps, ctx.motion, ctx.target, mbs[..to], motion_from + x, x, row, mut b.samples, mut b.pad, place) }
+            if mb.levels_len != 0 { add_inter(mut b.samples, place, mb, mb_levels(mb, ctx.syntax.levels), t.scales, t.pps, shape) }
+        } else {
+            if tools is .Some(t) {
+                let near = NO_SIDES
+                if mb.kind is .Inter {
+                    predict_inter(ctx.frames, t.slice, t.pps, ctx.motion, ctx.target, mb, motion_from + x, x, row, mut b.scratch, mut b.pad, SCRATCH)
+                } else if !(mb.kind is .Pcm) {
+                    near = mb_sides(mbs, above, x, t.pps.constrained_intra)
+                    if near.left != 0 { load_left(mut b.scratch, shape, b.samples, place) }
+                    if near.reach_up() {
+                        wait_for(progress, row - 1, std.num.min(x + 2, wide))
+                        load_above(mut b.scratch, shape, lines.samples, (kept(row - 1) * wide + x) * lines.words, lines.words, x > 0, x + 1 < wide)
+                    }
+                }
+                recon_scratch(mut b.scratch, ctx, mb, t, shape, near)
+            } else { grey(mut b.scratch, shape) }
+            store_mb(mut b.samples, place, b.scratch, shape)
+        }
+        if serves_intra(below, x, 1) { lines.keep(shape, b.samples, place.at, (kept(row) * wide + x) * lines.words, 1) }
+        progress[row * PROGRESS_STEP].store(x + 1, .Release)
+    }
+}
+
+/// Where macroblock or pair `i` of a span is.
+@inline(always) @overflow(wrap)
+priv fn span_target(shape: Shape, i: u64) -> PredTarget {
+    PredTarget { at: [SPAN_AT[0] + i * 16, SPAN_AT[1] + i * shape.width[1], SPAN_AT[2] + i * shape.width[2]], row: [SPAN_ROW; 3] }
+}
+
+/// What macroblock `x` of the row `mbs` may use for intra prediction.
+@inline(always) @overflow(wrap)
+priv fn mb_sides(mbs: [Mb], above: [Mb], x: u64, only_intra: bool) -> Sides {
+    let mb: view Mb = mbs[x]
+    let near = NO_SIDES
+    if x > 0 && usable(mbs[x - 1], mb, only_intra) { near.left = ALL_ROWS; near.corners = ALL_ROWS - 1 }
+    if above.len() == 0 { return near }
+    if x > 0 && usable(above[x - 1], mb, only_intra) { near.corners |= 1 }
+    near.top = usable(above[x], mb, only_intra)
+    near.top_right = x + 1 < above.len() && usable(above[x + 1], mb, only_intra)
+    near
+}
+
+/// Whether any samples above the macroblock are usable.
+@inline(always)
+priv fn Sides.reach_up(m: Sides) -> bool { m.top || m.top_right || (m.corners & 1) != 0 }
+
+/// Whether intra prediction in the row `below` may read the bottom of macroblock or pair `x` of this one, which is
+/// `size` macroblocks.
+@inline(always) @overflow(wrap)
+priv fn serves_intra(below: [Mb], x: u64, size: u64) -> bool {
+    for i in (std.num.max(x, 1) - 1) * size..std.num.min((x + 2) * size, below.len()) { if below[i].kind.is_intra() { return true } }
+    false
+}
+
+/// Leaves the last `count` lines of the macroblock or pair at `at` to the row below, from word `to`.
+@inline(always) @overflow(wrap)
+priv fn RowLines.keep(l: RowLines, shape: Shape, samples: [i16; 15360], at: [u64; 3], to: u64, count: u64) {
+    for p in 0..shape.planes {
+        for i in 0..count {
+            let from = at[p] + (count * shape.height[p] - count + i) * SPAN_ROW
+            transfuse.media.keep_samples(samples[from..from + shape.width[p]], l.samples, to + i * l.words + word_of(p, shape))
+        }
+    }
+}
+
+/// Finishes a macroblock in the scratch buffer, which holds its inter prediction or its neighbours.
+@inline(always)
+priv fn recon_scratch(mut s: [i16], ctx: ReconContext, mb: Mb, t: MbTools, shape: Shape, near: Sides) {
+    if mb.switching is .Coded && t.slice.header.switching is .Some(sw) {
+        recon_switching(mut s, mb, ctx.syntax.levels, sw, t.pps, near)
+    } else {
+        recon_mb(mut s, mb, ctx.syntax.levels, t.scales, t.pps, shape, near)
+    }
+}
+
+/// Copies the scratch buffer's macroblock into the span.
+@inline(always) @overflow(wrap)
+priv fn store_mb(mut samples: [i16; 15360], to: PredTarget, s: [i16; 1632], shape: Shape) {
+    for p in 0..shape.planes {
+        for y in 0..shape.height[p] { put_row(mut samples, to.at[p] + y * to.row[p], s, PLANE_AT[p] + y * STRIDE, shape.width[p]) }
+    }
+}
+
+/// Takes the column left of a macroblock from the span.
+@inline(always) @overflow(wrap)
+priv fn load_left(mut s: [i16; 1632], shape: Shape, samples: [i16; 15360], to: PredTarget) {
+    for p in 0..shape.planes {
+        for y in 0..shape.height[p] { s[PLANE_AT[p] + y * STRIDE - 1] = samples[to.at[p] + y * to.row[p] - 1] }
+    }
+}
+
+/// Reconstructs a row of macroblock pairs. Neighbouring samples always lie next to the macroblock's
+/// own lines in the picture, whatever kinds the pairs are, so they come from the span; only the
+/// lines above the pair come from the row above.
+@overflow(wrap)
+priv fn recon_pairs(ctx: ReconContext, row: u64, from: u64, to: u64, mut b: SpanBuffer) {
+    let shape = Shape.of(ctx.layout.format)
+    let wide = ctx.syntax.mbs_wide
+    let mbs: [Mb] = ctx.syntax.mbs
+    let below = if (row + 1) * 2 < ctx.syntax.mbs_high { mbs[(row + 1) * wide * 2..(row + 2) * wide * 2] } else { mbs[0..0] }
+    let lines = ctx.lines
+    let progress: [std.sync.Atomic<u64>] = lines.progress
+    for x in from..to {
+        let pair = row * wide + x
+        let field = mbs[pair * 2].field
+        for bottom in 0..2u64 {
+            let addr = pair * 2 + bottom
+            let mb: view Mb = mbs[addr]
+            let place = pair_target(shape, x - from, bottom, field)
+            let tools = ctx.tools(mb)
+            if tools is .Some(t) && mb.predicts_from_frames() {
+                predict_inter(ctx.frames, t.slice, t.pps, ctx.motion, ctx.target, mb, addr, x, row * 2 + bottom, mut b.samples, mut b.pad, place)
+                if mb.levels_len != 0 { add_inter(mut b.samples, place, mb, mb_levels(mb, ctx.syntax.levels), t.scales, t.pps, shape) }
+                continue
+            }
+            if tools is .Some(t) {
+                let near = NO_SIDES
+                if mb.kind is .Inter {
+                    predict_inter(ctx.frames, t.slice, t.pps, ctx.motion, ctx.target, mb, addr, x, row * 2 + bottom, mut b.scratch, mut b.pad, SCRATCH)
+                } else if !(mb.kind is .Pcm) {
+                    near = pair_sides(mbs, PairNeighbours.of(mbs, wide, addr, field, .Some(mb.slice)), mb, t.pps.constrained_intra)
+                    if x > 0 { load_left(mut b.scratch, shape, b.samples, place) }
+                    if bottom == 1 && !field {
+                        load_middle(mut b.scratch, shape, b.samples, place, x > 0)
+                    } else if near.reach_up() {
+                        wait_for(progress, row - 1, std.num.min(x + 2, wide))
+                        let line = if field && bottom == 0 { 0u64 } else { 1 }
+                        load_above(mut b.scratch, shape, lines.samples, ((kept(row - 1) * wide + x) * 2 + line) * lines.words, 2 * lines.words, x > 0, x + 1 < wide)
+                    }
+                }
+                recon_scratch(mut b.scratch, ctx, mb, t, shape, near)
+            } else { grey(mut b.scratch, shape) }
+            store_mb(mut b.samples, place, b.scratch, shape)
+        }
+        if serves_intra(below, x, 2) { lines.keep(shape, b.samples, span_target(shape, x - from).at, (kept(row) * wide + x) * 2 * lines.words, 2) }
+        progress[row * PROGRESS_STEP].store(x + 1, .Release)
+    }
+}
+
+/// The lines of the span that a macroblock of MBAFF pair `i` covers.
+@inline(always) @overflow(wrap)
+priv fn pair_target(shape: Shape, i: u64, bottom: u64, field: bool) -> PredTarget {
+    let to = span_target(shape, i)
+    if field { to.row = [2 * SPAN_ROW; 3] }
+    for p in 0..3u64 { to.at[p] += bottom * SPAN_ROW * (if field { 1 } else { shape.height[p] }) }
+    to
+}
+
+/// Loads the line above the bottom frame macroblock of a pair, and the corner.
+@overflow(wrap)
+priv fn load_middle(mut s: [i16; 1632], shape: Shape, samples: [i16; 15360], to: PredTarget, corner: bool) {
+    for p in 0..shape.planes {
+        let from = to.at[p] - to.row[p]
+        let at = PLANE_AT[p] - STRIDE
+        put_row(mut s, at, samples, from, shape.width[p])
+        if corner { s[at - 1] = samples[from - 1] }
+    }
+}
+
+/// What a macroblock of an MBAFF frame may use for intra prediction (6.4.12.2).
+@overflow(wrap)
+priv fn pair_sides(mbs: [Mb], n: PairNeighbours, mb: Mb, only_intra: bool) -> Sides {
+    let near = NO_SIDES
+    near.top = usable_at(mbs, n.at(0, -1, 16, 16), mb, only_intra)
+    near.top_right = usable_at(mbs, n.at(16, -1, 16, 16), mb, only_intra)
+    for i in 0..4i32 {
+        // Neighbouring rows of a frame macroblock can belong to the two fields of the pair to the left.
+        let left = usable_at(mbs, n.at(-1, 4 * i, 16, 16), mb, only_intra) && usable_at(mbs, n.at(-1, 4 * i + 1, 16, 16), mb, only_intra)
+        if left { near.left |= 1u32 << i.to_u32() }
+        if usable_at(mbs, n.at(-1, 4 * i - 1, 16, 16), mb, only_intra) { near.corners |= 1u32 << i.to_u32() }
+    }
+    near
+}
+
+@inline
+priv fn usable_at(mbs: [Mb], r: MbRow, mb: Mb, only_intra: bool) -> bool {
+    r.mb != NO_MB && (!only_intra || mbs[r.mb].serves_constrained(mb))
+}
+
+/// Whether intra prediction may use a neighbouring macroblock. Neighbours that come first in
+/// decoding order are available when they are in the same slice.
+@inline(always)
+priv fn usable(n: Mb, mb: Mb, only_intra: bool) -> bool {
+    n.slice == mb.slice && !(n.kind is .Missing) && (!only_intra || n.serves_constrained(mb))
+}
+
+/// Fills every plane and its neighbours with mid-grey.
+priv fn grey(mut s: [i16], shape: Shape) {
+    for p in 0..shape.planes {
+        let v = 1 << (shape.bits[p] - 1).to_i32()
+        fill_block(mut s, PLANE_AT[p] - STRIDE - 1, 16, 17, v)
+        fill_block(mut s, PLANE_AT[p] - STRIDE + 8, 16, 17, v)
+    }
+}
+
+/// Loads the samples above a macroblock whose upper neighbour's line is at `at`, with the next macroblock's `words`
+/// further. Also takes the corner sample and, for planes with 4x4 or 8x8 prediction, eight samples above and to the right.
+@inline(always) @overflow(wrap)
+priv fn load_above(mut s: [i16], shape: Shape, lines: [std.sync.Atomic<u64>], at: u64, words: u64, corner: bool, right: bool) {
+    let from = at
+    for p in 0..shape.planes {
+        let to = PLANE_AT[p] - STRIDE
+        let n = shape.width[p] / 4
+        if corner { s[to - 1] = ((lines[from + n - 1 - words].load(.Relaxed) >> 48) & 0x7fff).to_i16() }
+        transfuse.media.load_samples(lines, from, mut s[to..to + shape.width[p]])
+        if n == 4 && right { transfuse.media.load_samples(lines, from + words, mut s[to + 16..to + 24]) }
+        from += n
+    }
+}
+
+/// Where a plane's words start among a macroblock's in `RowLines`.
+@inline(always) @overflow(wrap)
+priv fn word_of(p: u64, shape: Shape) -> u64 { if p == 0 { 0 } else { 4 + (p - 1) * (shape.width[1] / 4) } }

@@ -1,0 +1,78 @@
+namespace transfuse.h264
+
+/// Decodes a stream that is still arriving, one access unit at a time, and shows each picture as soon as it
+/// is decoded. That is only right without B pictures, which live encoders leave out; streams that predict
+/// motion from other pictures fail with `Unsupported`.
+pub struct Live {
+    decoder: Decoder
+    buffers: transfuse.pipeline.Buffers
+    pool: Vec<transfuse.media.Canvas>
+    sets: Option<ParameterSets>
+    motion: Vec<Motion>
+    /// One for each thread that draws.
+    scratch: Vec<transfuse.pipeline.Scratch>
+}
+
+/// Threads that draw a picture, each a row at a time. With as many rows on their way as the rings keep,
+/// a row overwrites what one before it still reads.
+priv const THREADS: u64 = KEPT_ROWS - 1
+
+pub fn Live.new() -> Live {
+    Live {
+        decoder: Decoder { planner: Planner.new([], false), held: .None, failure: .None, ended: false, left: [], spare: [] },
+        buffers: transfuse.pipeline.Buffers.new(), pool: [], sets: .None, motion: [], scratch: [transfuse.pipeline.Scratch.new() for _ in 0..THREADS],
+    }
+}
+
+/// Decodes `unit`, an access unit in Annex B format, and hands its picture to `show` with how to read its colours. Parameter sets may come
+/// with a picture or alone.
+pub fn Live.push(mut d: Live, unit: [u8], show: |transfuse.media.Decoded, transfuse.media.Signal| -> () from {}) needs { std.tasks.Tasks } fails { transfuse.media.Error } {
+    d.decoder.planner.nals = transfuse.bits.split_annexb(unit)
+    d.decoder.planner.next = 0
+    d.decoder.planner.size = unit.len()
+    d.decoder.ended = false
+    d.decoder.failure = .None
+    loop {
+        let step: transfuse.pipeline.Step<Drawing, ParameterSets> = d.decoder.plan_picture(unit, mut d.buffers, d.pool)
+        match move step {
+            .Refill => d.buffers.refill(mut d.pool, 1),
+            .End { failure, .. } => {
+                if failure is .Some(e) { fail e.clone() }
+                return
+            },
+            .Picture { planned } => {
+                let transfuse.pipeline.Fresh { job, sets } = move planned
+                if move sets is .Some(s) { d.sets = .Some(move s) }
+                d.draw(move job, unit, show)?
+            },
+        }
+    }
+}
+
+priv fn Live.draw(mut d: Live, move job: transfuse.pipeline.Job<Drawing>, unit: [u8], show: |transfuse.media.Decoded, transfuse.media.Signal| -> () from {}) needs { std.tasks.Tasks } fails { transfuse.media.Error } {
+    let transfuse.pipeline.Job { ticket, body } = move job
+    let .Some(sets) = d.sets else { fail .Malformed { what: "picture without parameter sets" } }
+    if !ticket.cols.is_empty() { fail .Unsupported { what: "motion predicted from another picture" } }
+    let .Some(sps) = sets.sps[body.plan.sps] else { fail .Malformed { what: "missing sequence parameter set" } }
+    let signal = sps.signal
+    body.parse(mut ticket, unit, sets)?
+    let none: Vec<std.sync.Shared<Vec<Motion>>> = Vec.new_linear()
+    let made = try body.derive(ticket, sets, transfuse.pipeline.MotionStore { buffers: [], motions: none }, mut d.motion, d.pool)
+    none.drain_with { move m => std.sync.Shared.release(move m) }
+    let rows = made?
+    let next = std.sync.Atomic.new(0u64)
+    let scratch = std.mem.take(mut d.scratch)
+    std.tasks.par_for_chunks_mut(mut scratch, 1) { _, mut own =>
+        loop {
+            let y = next.fetch_add(1, .Relaxed)
+            if y >= rows.len() { break }
+            body.draw_row(ticket, sets, d.motion, y, d.pool, mut own[0])
+        }
+    }
+    d.scratch = move scratch
+    if body.plan.target.pic.structure is .Frame || body.plan.target.second_field {
+        show(transfuse.media.Decoded { canvas: d.pool[ticket.to], crop: d.buffers.crops[ticket.to] }, signal)
+    }
+    d.decoder.settle(move body)?
+    for at in ticket.freed { d.buffers.release(at, d.pool) }
+}
