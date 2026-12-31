@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Veincast cover</title>
+<style>
+  * { margin: 0; box-sizing: border-box; }
+  body { width: 1280px; height: 520px; overflow: hidden; background: #0b0b0b; font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", monospace; }
+  canvas, svg { position: absolute; inset: 0; width: 1280px; height: 520px; }
+  .copy { position: absolute; left: 112px; top: 306px; color: #f4efee; font-size: 23px; line-height: 40px; }
+  .ink { position: relative; display: inline-block; padding: 0 9px; line-height: 30px; color: #0b0b0b; font-weight: 700; isolation: isolate; }
+  .ink::before { content: ""; position: absolute; inset: 0; background: #dc1f3a; z-index: -1; filter: url(#rough); }
+</style>
+<canvas width="2560" height="1040"></canvas>
+<svg viewBox="0 0 1280 520">
+  <defs>
+    <filter id="rough" x="-10%" y="-20%" width="120%" height="140%"><feTurbulence type="fractalNoise" baseFrequency=".045 .09" numOctaves="3" seed="7"/><feDisplacementMap in="SourceGraphic" scale="7" xChannelSelector="R" yChannelSelector="G"/></filter>
+    <filter id="edge" x="-5%" y="-5%" width="110%" height="110%"><feTurbulence type="fractalNoise" baseFrequency=".02" numOctaves="2" seed="4"/><feDisplacementMap in="SourceGraphic" scale="5" xChannelSelector="R" yChannelSelector="G"/></filter>
+    <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><path d="M0 0V7" stroke="#0b0b0b" stroke-width="3.4"/></pattern>
+    <clipPath id="screen"><rect x="-127" y="-271" width="254" height="542" rx="27"/></clipPath>
+  </defs>
+  <image href="icon/veincast-1024.png" x="92" y="92" width="184" height="184"/>
+  <path fill="#fff" transform="translate(78 108) scale(.4)" d="M732.8 200.43 668.38 380H616.62L548.53 200.43H603.87L649.63 336.86H635.06L678.82 200.43ZM833.14 383.46Q806.24 383.46 786 372Q765.76 360.54 754.54 339.62Q743.32 318.69 743.32 290.38Q743.32 262.53 754.54 241.29Q765.76 220.05 786 207.99Q806.24 195.93 833.14 195.93Q860.82 195.93 880.96 208.41Q901.09 220.88 912.11 242.02Q923.12 263.15 923.12 289.75Q923.12 294.61 922.83 298.93Q922.54 303.25 921.97 305.87H785.07V267.83H880.94L874.63 283.29Q874.63 263.1 864.54 250.32Q854.46 237.55 833.56 237.55Q814.76 237.55 803.57 248.92Q792.38 260.3 792.38 279.2V299.13Q792.38 319.35 804.04 330.62Q815.69 341.88 836.27 341.88Q853.55 341.88 863.52 334.9Q873.5 327.91 880.64 317.45L916.93 337.62Q905.28 359.29 883.97 371.38Q862.67 383.46 833.14 383.46ZM1002.81 380H949V200.43H1002.81ZM944.33 143.91Q944.33 129.51 952.94 120.74Q961.56 111.97 975.91 111.97Q990.31 111.97 998.89 120.74Q1007.48 129.51 1007.48 143.91Q1007.48 157.73 998.89 166.4Q990.31 175.07 975.91 175.07Q961.56 175.07 952.94 166.4Q944.33 157.73 944.33 143.91ZM1150.6 195.93Q1168.86 195.93 1180.18 202.15Q1191.51 208.36 1197.48 218.88Q1203.45 229.4 1205.55 242.77Q1207.64 256.14 1207.64 270.46V380H1154.04V273.59Q1154.04 258.26 1148.55 253.32Q1143.05 248.38 1133.8 248.38Q1126.01 248.38 1117.75 251.38Q1109.5 254.38 1101.93 259.85Q1094.37 265.32 1088.19 272.52L1078.81 245.29H1093.85V380H1040.26V200.43H1080.04L1090.87 235.97L1072.52 234.57Q1081.97 223.86 1094.19 215.16Q1106.41 206.46 1120.72 201.19Q1135.03 195.93 1150.6 195.93ZM1323.02 384.5Q1295.49 384.5 1274.77 372.37Q1254.06 360.23 1242.63 338.88Q1231.2 317.54 1231.2 290.01Q1231.2 262.68 1242.63 241.45Q1254.06 220.21 1274.77 208.07Q1295.49 195.93 1323.02 195.93Q1352.84 195.93 1374.96 210.69Q1397.09 225.45 1406.63 250.4L1358 271.97Q1352.96 260.51 1344.55 254.18Q1336.13 247.85 1323.17 247.85Q1306.98 247.85 1295.94 259.12Q1284.91 270.4 1284.91 290.01Q1284.91 309.83 1295.94 321Q1306.98 332.17 1323.17 332.17Q1336.13 332.17 1344.55 325.94Q1352.96 319.72 1358 308.47L1406.63 329.82Q1396.93 354.57 1374.67 369.54Q1352.42 384.5 1323.02 384.5ZM1482.68 384.93Q1463.21 384.93 1448.37 377.38Q1433.53 369.83 1425.32 356.17Q1417.12 342.51 1417.12 324.46Q1417.12 305.59 1425.92 292.13Q1434.73 278.68 1449.67 271.33Q1464.62 263.98 1483.1 263.98Q1509.63 263.98 1526.27 276.07Q1542.92 288.16 1548.32 311.06L1525.05 306.89V264.96Q1525.05 255.04 1518.07 247.68Q1511.09 240.33 1495.81 240.33Q1485.74 240.33 1473.02 242.82Q1460.31 245.31 1446.47 252.01L1430.87 213.53Q1446.96 205.57 1465.51 200.75Q1484.06 195.93 1503.44 195.93Q1528.44 195.93 1545.27 204.89Q1562.09 213.86 1570.47 229.87Q1578.86 245.88 1578.86 267.25V380H1534.92L1524.28 345.24L1548.32 337.86Q1542.34 359.94 1525.87 372.43Q1509.4 384.93 1482.68 384.93ZM1499.29 346.42Q1511.07 346.42 1518.27 340.35Q1525.47 334.29 1525.47 324.46Q1525.47 314.47 1518.27 308.48Q1511.07 302.49 1499.29 302.49Q1487.1 302.49 1480 308.48Q1472.91 314.47 1472.91 324.46Q1472.91 334.29 1480 340.35Q1487.1 346.42 1499.29 346.42ZM1678.55 385.34Q1657.12 385.34 1638.22 376.95Q1619.31 368.55 1603.81 347.88L1634.22 318.69Q1646.58 331.65 1658.05 337.18Q1669.52 342.72 1682.96 342.72Q1690.95 342.72 1695.92 339.16Q1700.88 335.61 1700.88 330.34Q1700.88 326.13 1697.97 323.08Q1695.06 320.03 1687.03 317.12Q1679.01 314.2 1663.65 310.32Q1635.14 303.14 1621.44 289.88Q1607.75 276.63 1607.75 253.91Q1607.75 237.76 1616.14 224.4Q1624.52 211.03 1640.35 202.96Q1656.17 194.89 1677.77 194.89Q1703.65 194.89 1721.58 204.67Q1739.5 214.44 1751.18 228.33L1718.12 256.76Q1710.27 249.32 1698.9 244.15Q1687.53 238.98 1673.1 238.98Q1665.38 238.98 1659.86 242.03Q1654.34 245.09 1654.34 250.72Q1654.34 256.14 1660.98 259.85Q1667.62 263.56 1687.33 268.39Q1720.68 276.3 1735.31 289.96Q1749.93 303.61 1749.93 326.51Q1749.93 344.13 1740.62 357.42Q1731.32 370.71 1715.25 378.03Q1699.19 385.34 1678.55 385.34ZM1857.29 383.1Q1827.55 383.1 1810.55 368.29Q1793.55 353.48 1793.55 320.1V202.64L1792.92 200.43L1803.86 157.34H1847.15V308.32Q1847.15 320.9 1852.99 326.24Q1858.84 331.59 1868.37 331.59Q1873.99 331.59 1878.86 330.65Q1883.74 329.71 1887.2 328.61V378.8Q1880.76 380.89 1873.61 381.99Q1866.46 383.1 1857.29 383.1ZM1765.6 249.84V200.43H1887.2V249.84Z"/>
+  <g transform="translate(1056 282) rotate(9)">
+    <g filter="url(#edge)">
+      <rect x="-140" y="-284" width="280" height="568" rx="40" fill="#0b0b0b" stroke="#dc1f3a" stroke-width="5"/>
+      <rect x="-127" y="-271" width="254" height="542" rx="27" fill="#dc1f3a"/>
+    </g>
+    <g clip-path="url(#screen)" id="ui" font-family="JetBrainsMono Nerd Font, JetBrains Mono, monospace" font-weight="700" font-size="15"></g>
+  </g>
+</svg>
+<div class="copy">
+  <p>your <span class="ink">ANDROID</span> screen on your computer,</p>
+  <p>for you and <span class="ink">YOUR AGENTS</span></p>
+</div>
+<script>
+  let seed = 11
+  const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32)
+  const cv = document.querySelector("canvas"), W = cv.width, H = cv.height, g = cv.getContext("2d")
+  const layer = () => { const c = document.createElement("canvas"); c.width = W; c.height = H; const x = c.getContext("2d", { willReadFrequently: true }); x.scale(2, 2); x.lineCap = "round"; x.strokeStyle = "#fff"; return x }
+  const core = layer(), main = layer()
+
+  function vein(x, y, a, w, len, depth) {
+    let drift = 0
+    for (let i = 0; i < len; i++) {
+      drift = drift * 0.86 + (rnd() - 0.5) * 0.17
+      a += drift
+      const t = w * (1 - (i / len) * 0.85), nx = x + Math.cos(a) * 5, ny = y + Math.sin(a) * 5
+      core.lineWidth = Math.max(t, 0.7)
+      core.beginPath(); core.moveTo(x, y); core.lineTo(nx, ny); core.stroke()
+      x = nx; y = ny
+      if (depth && i > 3 && rnd() < 0.085) vein(x, y, a + (rnd() < 0.5 ? -1 : 1) * (0.45 + rnd() * 0.5), t * 0.62, len * (0.3 + rnd() * 0.3), depth - 1)
+    }
+  }
+  function trunk(p, w0, w1) {
+    const at = (t) => [0, 1].map((k) => (1 - t) ** 3 * p[0][k] + 3 * (1 - t) ** 2 * t * p[1][k] + 3 * (1 - t) * t * t * p[2][k] + t ** 3 * p[3][k])
+    let last = at(0)
+    for (let i = 1; i <= 160; i++) {
+      const q = at(i / 160), a = Math.atan2(q[1] - last[1], q[0] - last[0]), w = w0 + (w1 - w0) * (i / 160)
+      q[1] += Math.sin(i / 7) * 1.6
+      main.lineWidth = w
+      main.beginPath(); main.moveTo(...last); main.lineTo(...q); main.stroke()
+      if (i > 12 && rnd() < 0.13) vein(...q, a + (rnd() < 0.5 ? -1 : 1) * (0.4 + rnd() * 0.5), w * 0.55, 22 + rnd() * 26, 3)
+      last = q
+    }
+  }
+  trunk([[980, 410], [620, 570], [-290, 480], [172, 262]], 15, 7)
+  trunk([[980, 120], [800, -10], [560, 80], [250, 36]], 11, 2)
+  trunk([[1130, 300], [1210, 260], [1230, 380], [1300, 400]], 11, 6)
+  trunk([[1150, 150], [1210, 170], [1240, 90], [1300, 70]], 7, 4)
+  for (const [x, y, a, w] of [[930, 300, 2.9, 7], [930, 350, 2.6, 7]]) vein(x, y, a, w, 48, 3)
+
+  core.globalCompositeOperation = "destination-out"
+  core.filter = "blur(22px)"
+  core.fillRect(275, 135, 590, 150)
+  core.fillRect(100, 295, 520, 105)
+  core.filter = "none"
+  core.globalCompositeOperation = "source-over"
+  core.drawImage(main.canvas, 0, 0, 1280, 520)
+
+  const halo = layer()
+  halo.setTransform(1, 0, 0, 1, 0, 0)
+  for (const [r, o] of [[70, 1], [26, 0.9], [10, 0.8]]) { halo.filter = `blur(${r}px)`; halo.globalAlpha = o; halo.globalCompositeOperation = "lighter"; halo.drawImage(core.canvas, 0, 0) }
+  const px = halo.getImageData(0, 0, W, H).data
+
+  const glow = g.createRadialGradient(2080, 540, 0, 2080, 540, 1300)
+  glow.addColorStop(0, "#4a0713"); glow.addColorStop(0.5, "#1c070b"); glow.addColorStop(1, "#0b0b0b")
+  g.fillStyle = glow; g.fillRect(0, 0, W, H)
+
+  g.fillStyle = "#b3132c"
+  const s = 11, c = Math.cos(0.42), n = Math.sin(0.42)
+  for (let i = -260; i < 320; i++) for (let j = -260; j < 260; j++) {
+    const x = (i * c - j * n) * s + W / 2, y = (i * n + j * c) * s + H / 2
+    if (x < 0 || y < 0 || x >= W || y >= H) continue
+    const v = px[((y | 0) * W + (x | 0)) * 4 + 3] / 255, r = Math.sqrt(Math.max(v - 0.06, 0)) * s * 0.62
+    if (r > 0.8) { g.beginPath(); g.arc(x, y, r, 0, 7); g.fill() }
+  }
+  core.setTransform(1, 0, 0, 1, 0, 0)
+  core.globalCompositeOperation = "source-in"; core.fillStyle = "#dc1f3a"; core.fillRect(0, 0, W, H)
+  g.drawImage(core.canvas, 0, 0)
+
+  const rows = [["e1", 150], ["e2", 104], ["e3", 132], ["e4", 90], ["e5", 140], ["e6", 112], ["e7", 126]]
+  let ui = '<rect x="-127" y="-271" width="254" height="542" fill="url(#hatch)" opacity=".16"/><rect x="-38" y="-256" width="76" height="17" rx="8.5" fill="#0b0b0b"/>'
+  rows.forEach(([ref, w], i) => {
+    const y = -196 + i * 64, hot = ref === "e5"
+    ui += `<g filter="url(#edge)"><rect x="-111" y="${y}" width="222" height="52" rx="7" fill="${hot ? "#fff" : "#0b0b0b"}"/></g>`
+      + `<rect x="-52" y="${y + 15}" width="${w}" height="8" rx="4" fill="${hot ? "#0b0b0b" : "#dc1f3a"}"/><rect x="-52" y="${y + 30}" width="${w * 0.6}" height="6" rx="3" fill="${hot ? "#0b0b0b" : "#dc1f3a"}" opacity=".5"/>`
+      + `<text x="-94" y="${y + 31}" fill="${hot ? "#dc1f3a" : "#fff"}">${ref}</text>`
+  })
+  document.getElementById("ui").innerHTML = ui
+</script>

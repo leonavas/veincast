@@ -1,4 +1,4 @@
-# Veincast
+<h1 align="center"><img src="branding/cover.png" alt="Veincast" width="100%"></h1>
 
 Shows your Android screen on the computer, lets you control it with mouse and keyboard, and gives AI agents a phone that they can really use. No app to install on the phone.
 
