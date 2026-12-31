@@ -1,45 +1,45 @@
-# Comparar com o scrcpy
+# Compare with scrcpy
 
-Mede o Veincast e o cliente original do scrcpy 5.2 no mesmo PC, com as mesmas opções: 8 Mbit/s, H.264, sem som.
+Measures Veincast and the original scrcpy 5.2 client on the same PC, with the same options: 8 Mbit/s, H.264, no sound.
 
 ```sh
-tools/bench/bench.py                # tudo: cerca de 4 min, com o celular no USB
-tools/bench/bench.py --no-phone     # só o vídeo gravado, cerca de 2 min
+tools/bench/bench.py                # everything: about 4 min, with the phone on USB
+tools/bench/bench.py --no-phone     # only the recorded video, about 2 min
 tools/bench/bench.py --runs 10 --json /tmp/r.json
 ```
 
-Precisa de `sway`, `ffmpeg`, `ninja`, `git`, `uv` (ou `meson`), `adb`, Blood e os cabeçalhos do SDL3 e do FFmpeg. O clone do scrcpy fica em `/work/veincast-ref/scrcpy`; use `--scrcpy` para outro caminho ou uma URL. O primeiro uso compila o scrcpy em `/tmp/veincast-bench`. O Veincast é compilado de novo a cada vez, em uma cópia.
+Needs `sway`, `ffmpeg`, `ninja`, `git`, `uv` (or `meson`), `adb`, Blood, and the SDL3 and FFmpeg headers. The scrcpy clone is expected in `/work/veincast-ref/scrcpy`; use `--scrcpy` for another path or a URL. The first use builds scrcpy in `/tmp/veincast-bench`. Veincast is built again each time, in a copy.
 
-## O que é medido
+## What is measured
 
-- **Três clientes:** `veincast`, `scrcpy-sw` (`--hwdec=disabled`) e `scrcpy-hw` (`--hwdec=vaapi`, que é o que o scrcpy escolhe sozinho aqui).
-- **Com o celular:** a lista de Configurações em uma tela virtual. A roda do mouse vem de um mouse virtual, e o tempo vai até a primeira imagem que mudou. Só conta a rolagem para baixo, porque a primeira imagem dela passa de 60 kB e não se confunde com a animação anterior.
-- **Sem o celular:** o script faz o papel do `adb` e do servidor e manda sempre o mesmo vídeo a 60 fps, depois o mais rápido que o cliente aceita. É o número mais estável para comparar otimizações.
-- **CPU e memória:** nos binários sem alteração. "Still screen" são 10 imagens por segundo, porque o celular repete a última imagem nesse ritmo quando nada muda.
+- **Three clients:** `veincast`, `scrcpy-sw` (`--hwdec=disabled`) and `scrcpy-hw` (`--hwdec=vaapi`, which is what scrcpy chooses by itself here).
+- **With the phone:** the Settings list on a virtual display. The scroll comes from a virtual mouse, and the time runs until the first picture that changed. Only scrolling down counts, because its first picture is larger than 60 kB and cannot be confused with the previous animation.
+- **Without the phone:** the script plays the part of `adb` and the server, and always sends the same video at 60 fps, then as fast as the client accepts it. This is the most stable number to compare optimizations.
+- **CPU and memory:** on the unchanged binaries. "Still screen" is 10 pictures per second, because the phone repeats the last picture at that rate when nothing changes.
 
-Cada célula traz o valor de todas as amostras e, entre parênteses, a menor e a maior execução. Diferença menor que essa faixa é ruído. A ordem dos clientes gira a cada rodada, e cada execução espera a máquina acalmar; se outros programas usarem mais de 5 núcleos, ela é repetida.
+Each cell has the value of all samples and, in parentheses, the lowest and the highest run. A difference smaller than that range is noise. The order of the clients rotates in each round, and each run waits for the machine to calm down; if other programs use more than 5 cores, the run is repeated.
 
-O fim da conta é o retorno do `SDL_RenderPresent`, nos dois clientes. Quem decodifica na GPU pode deixar trabalho para depois desse retorno, por isso as linhas "packet to card done" repetem o vídeo gravado com `finish.c` carregado por `LD_PRELOAD`: ele espera a GPU terminar de desenhar cada imagem (`vkQueueWaitIdle` ou `glFinish`). O que o monitor faz depois não aparece.
+The end point is the return of `SDL_RenderPresent`, in both clients. A client that decodes on the GPU can leave work for after that return, so the "packet to card done" rows replay the recorded video with `finish.c` loaded through `LD_PRELOAD`: it waits for the GPU to finish drawing each picture (`vkQueueWaitIdle` or `glFinish`). What the monitor does after that does not show.
 
-"start to picture, less the phone" desconta os 0,7 s que o celular de mentira demora para responder; um de verdade demora mais.
+"start to picture, less the phone" leaves out the 0.7 s that the pretended phone takes to answer; a real one takes longer.
 
-**Cuidado com o celular:** cada execução cria uma tela virtual. Com uma a cada 5 segundos, a interface do celular travou e o Android a reiniciou. Por isso são só 2 execuções longas por cliente (`--phone-runs`), com 5 s de descanso.
+**Be careful with the phone:** each run creates a virtual display. With one every 5 seconds, the phone's interface hung and Android restarted it. That is why there are only 2 long runs per client (`--phone-runs`), with 5 s of rest.
 
-## Pontos de medição
+## Trace points
 
-`scrcpy.patch` (no scrcpy) e a lista `POINTS` do script (no Veincast) acrescentam aos dois clientes as mesmas linhas no stderr, `T <ponto> <agora> <chegada do pacote> <valor>`, em microssegundos (`CLOCK_MONOTONIC`):
+`scrcpy.patch` (in scrcpy) and the `POINTS` list in the script (in Veincast) add the same lines on stderr to both clients, `T <point> <now> <packet arrival> <value>`, in microseconds (`CLOCK_MONOTONIC`):
 
-| Ponto | Quando |
+| Point | When |
 |---|---|
-| `R` | o pacote chegou inteiro (valor: tamanho) |
-| `D` | a imagem saiu do decoder; com decodificação na GPU, pode ser só a entrega do trabalho a ela, e aí vale o "packet to card done" |
-| `U` | a textura foi atualizada |
-| `P` | o present retornou |
-| `E` | o cliente recebeu o clique ou a roda |
-| `S` | a mensagem foi escrita no socket |
+| `R` | the whole packet arrived (value: size) |
+| `D` | the picture left the decoder; with GPU decoding this can be only the hand-over of the work, and then "packet to card done" is the one to trust |
+| `U` | the texture was updated |
+| `P` | the present returned |
+| `E` | the client received the click or the scroll |
+| `S` | the message was written to the socket |
 
-A lista procura linhas em `app/`, e não um trecho exato, para sobreviver a outras mudanças. Se uma linha sumir, o script diz qual ponto ficou sem lugar: ajuste a lista.
+The list looks for lines in `app/`, not for an exact passage, so that it survives other changes. If a line disappears, the script says which point lost its place: adjust the list.
 
-## O que ele muda
+## What it changes
 
-Nada fica alterado. A janela abre em um `sway` sem monitor, e os clientes e o `sway` são encerrados no fim, também com Ctrl+C. No celular, só existem a tela virtual e o servidor, que somem com o cliente. O celular é usado sob a trava `/tmp/vc/phone.lock` (`--lock`), se a pasta existir.
+Nothing stays changed. The window opens in a `sway` without a monitor, and the clients and `sway` are stopped at the end, also with Ctrl+C. On the phone there are only the virtual display and the server, which go away with the client. The phone is used under the lock `/tmp/vc/phone.lock` (`--lock`), if the folder exists.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""uv run --no-project --with pillow,numpy python gerar.py [PASTA_DA_PREVIA]"""
+"""uv run --no-project --with pillow,numpy python generate.py [PREVIEW_FOLDER]"""
 
 import base64
 import io
@@ -15,27 +15,27 @@ HERE = Path(__file__).resolve().parent
 TONES = (14, 34, 56, 88, 122, 170, 225)
 BLOOD = ("#5C0010", "#8C0015", "#BC081B", "#E01228", "#F2222F", "#FF3E3C", "#FF6050")
 FOLD = "#46000C"
-FLAT = {"base": "#86000F", "dobra": "#3D000A", "dir3": "#A00316", "dir2": "#CB0C20", "dir1": "#FF3638", "esq3": "#DB1428", "esq2": "#F92B33", "esq1": "#FF6A58"}
+FLAT = {"base": "#86000F", "fold": "#3D000A", "right3": "#A00316", "right2": "#CB0C20", "right1": "#FF3638", "left3": "#DB1428", "left2": "#F92B33", "left1": "#FF6A58"}
 M = "icon_main"
 THEMED = {
     "base": f"{{{{ mix {M} icon_contrast 45% }}}}",
-    "dobra": f"{{{{ mix {M} icon_contrast 80% }}}}",
-    "dir3": f"{{{{ mix {M} icon_contrast 34% }}}}",
-    "dir2": f"{{{{ mix {M} icon_contrast 18% }}}}",
-    "dir1": f"{{{{ mix {M} icon_paper 14% }}}}",
-    "esq3": f"{{{{ mix {M} icon_contrast 8% }}}}",
-    "esq2": f"{{{{ {M} }}}}",
-    "esq1": f"{{{{ mix {M} icon_paper 38% }}}}",
+    "fold": f"{{{{ mix {M} icon_contrast 80% }}}}",
+    "right3": f"{{{{ mix {M} icon_contrast 34% }}}}",
+    "right2": f"{{{{ mix {M} icon_contrast 18% }}}}",
+    "right1": f"{{{{ mix {M} icon_paper 14% }}}}",
+    "left3": f"{{{{ mix {M} icon_contrast 8% }}}}",
+    "left2": f"{{{{ {M} }}}}",
+    "left1": f"{{{{ mix {M} icon_paper 38% }}}}",
 }
 V = "M20 62C60 170 200 160 300 240C340 272 360 305 375 340L504 642L625 360C650 290 690 240 800 200C900 165 970 140 1004 62C1000 150 960 230 930 300L700 815C665 905 640 962 540 962H470C390 962 350 900 330 850L95 300C60 225 30 150 20 62Z"
 SHEETS = {
-    "dobra": "M412 765C480 860 520 893 565 893C650 893 740 730 850 480L504 480Z",
-    "dir3": "M560 766C700 710 770 640 850 480L1100 480V0H504V642Z",
-    "dir2": "M510 690C600 550 790 560 900 350L1100 350V0H504V642Z",
-    "dir1": "M520 610C610 420 890 340 1008 90L1100 0H504V642Z",
-    "esq3": "M180 480C280 690 420 820 560 820C620 820 655 795 676 775C640 798 590 780 525 690L504 642V0H-50V480Z",
-    "esq2": "M22 80C120 360 250 430 330 500C430 580 490 640 530 698L504 642V0H-50V80Z",
-    "esq1": "M20 62C70 240 220 290 330 365C400 410 430 450 450 515L504 515V0H-50V62Z",
+    "fold": "M412 765C480 860 520 893 565 893C650 893 740 730 850 480L504 480Z",
+    "right3": "M560 766C700 710 770 640 850 480L1100 480V0H504V642Z",
+    "right2": "M510 690C600 550 790 560 900 350L1100 350V0H504V642Z",
+    "right1": "M520 610C610 420 890 340 1008 90L1100 0H504V642Z",
+    "left3": "M180 480C280 690 420 820 560 820C620 820 655 795 676 775C640 798 590 780 525 690L504 642V0H-50V480Z",
+    "left2": "M22 80C120 360 250 430 330 500C430 580 490 640 530 698L504 642V0H-50V80Z",
+    "left1": "M20 62C70 240 220 290 330 365C400 410 430 450 450 515L504 515V0H-50V62Z",
 }
 
 
@@ -44,7 +44,7 @@ def rgb(color):
 
 
 def art():
-    px = np.asarray(Image.open(HERE / "fonte.png").convert("RGBA")).astype(float)
+    px = np.asarray(Image.open(HERE / "source.png").convert("RGBA")).astype(float)
     color, alpha = px[..., :3], px[..., 3]
     r, b = color[..., 0], color[..., 2]
     fold = np.clip((r - b) / (r + b + 1) / 0.35 + 0.35, 0, 1)[..., None]
@@ -66,7 +66,7 @@ def flat(colors):
 
 
 def lockup(im, ink):
-    box, d = (HERE / "palavra.txt").read_text().split("\n")[:2]
+    box, d = (HERE / "wordmark.txt").read_text().split("\n")[:2]
     x, y, w, h = map(float, box.split())
     buf = io.BytesIO()
     im.resize((512, 512), Image.LANCZOS).save(buf, "PNG", optimize=True)
@@ -103,11 +103,11 @@ def preview(folder):
             png(flat(colors), 24, bar.name)
             subprocess.run(["magick", "-size", "210x170", f"xc:{ground}", big.name, "-geometry", "+6+10", "-composite", bar.name, "-geometry", "+172+72", "-composite", folder / f"{d.name}.png"], check=True)
         cells.append(folder / f"{d.name}.png")
-    subprocess.run(["magick", "montage", *cells, "-geometry", "+3+3", "-tile", "7x", folder / "temas.png"], check=True)
+    subprocess.run(["magick", "montage", *cells, "-geometry", "+3+3", "-tile", "7x", folder / "themes.png"], check=True)
 
 
 def main():
-    out = HERE / "icone"
+    out = HERE / "icon"
     out.mkdir(exist_ok=True)
     im = art()
     small = flat(FLAT)
@@ -119,7 +119,7 @@ def main():
         im.resize((size, size), Image.LANCZOS).save(out / f"veincast-{size}.png", optimize=True)
     subprocess.run(["magick", *(out / f"veincast-{s}.png" for s in (16, 32, 48)), out / "favicon.ico"], check=True)
     (HERE / "logo.svg").write_text(lockup(im, "#2A0008"))
-    (HERE / "logo-escuro.svg").write_text(lockup(im, "#FFFFFF"))
+    (HERE / "logo-dark.svg").write_text(lockup(im, "#FFFFFF"))
 
 
 if __name__ == "__main__":

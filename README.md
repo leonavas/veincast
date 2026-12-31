@@ -1,189 +1,189 @@
 # Veincast
 
-Mostra a tela do Android no computador, deixa controlar com mouse e teclado, e dá a agentes de IA um celular que eles conseguem usar. Sem instalar app no celular.
+Shows your Android screen on the computer, lets you control it with mouse and keyboard, and gives AI agents a phone that they can really use. No app to install on the phone.
 
-- **Reescrita do [scrcpy](https://github.com/Genymobile/scrcpy), mais rápida**: o cliente original, em C, foi reescrito em [Blood](https://github.com/anomalyco/blood). A imagem reage 13 ms antes, com metade da CPU e menos da metade da memória ([números](#mais-rápido-que-o-scrcpy)). Ainda [faltam recursos](#estado), como gravação e câmera.
-- **Feito também para agentes**: `veincast agent` lê a tela como texto em menos de 0,1 s, contra 2,5 s do adb, e trabalha em uma tela virtual enquanto você usa o celular ([como usar](#para-agentes)).
+- **A faster rewrite of [scrcpy](https://github.com/Genymobile/scrcpy)**: the original client, in C, was rewritten in [Blood](https://github.com/anomalyco/blood). The picture reacts 13 ms sooner, with half the CPU and less than half the memory ([numbers](#faster-than-scrcpy)). Some [features are still missing](#status), such as recording and camera.
+- **Made for agents too**: `veincast agent` reads the screen as text in less than 0.1 s, against 2.5 s for adb, and works on a virtual display while you use the phone ([how to use it](#for-agents)).
 
-O servidor, que roda no celular, é o oficial do scrcpy v5.2, sem mudanças.
+The server, which runs on the phone, is the official one from scrcpy v5.2, unchanged.
 
-## Para agentes
+## For agents
 
-Com o adb puro, um agente espera 2,5 s para ler a tela, calcula coordenadas e ocupa o celular. Com o `veincast agent`, ele lê um texto curto, toca por referência e recebe a tela nova na mesma chamada:
+With plain adb, an agent waits 2.5 s to read the screen, computes coordinates and takes over the phone. With `veincast agent`, it reads a short text, taps by reference and gets the new screen in the same call:
 
 ```console
 $ out/veincast agent open com.android.settings -s
 background 702x1560 display=7
-window com.android.settings "Config."
-  text "Config."
-  button "Pesquisar nas Configurações" ref=e1
+window com.android.settings "Settings"
+  text "Settings"
+  button "Search settings" ref=e1
   list scrollable ref=e2
-    item "Conexões · Wi-Fi • Bluetooth • Gerenciador de chip" ref=e5
+    item "Connections · Wi-Fi • Bluetooth • SIM manager" ref=e5
     …
 $ out/veincast agent tap e5 -s
 ```
 
-- **Não atrapalha você**: os apps abrem em uma tela virtual. Sem janela no PC, e a tela do celular fica livre. `--phone` usa a tela real.
-- **Não toca no item errado**: se o que a ref indicava sumiu ou mudou, o comando falha em vez de tocar.
-- **Não precisa de `sleep`**: `-s` espera a tela ficar estável, e `wait --text` espera um texto.
-- **Aceita acentos**, que o `adb shell input text` não aceita bem.
+- **Stays out of your way**: apps open on a virtual display. There is no window on the PC, and the phone's screen stays free. `--phone` uses the real screen.
+- **Does not tap the wrong item**: if what the ref pointed to is gone or has changed, the command fails instead of tapping.
+- **Needs no `sleep`**: `-s` waits for the screen to settle, and `wait --text` waits for a text.
+- **Accepts accents**, which `adb shell input text` does not handle well.
 
-Medido em 30/12/2026 em um S21+, por USB, em Configurações. São 5 medições no Veincast, na tela virtual, e 3 no adb:
+Measured on 2026-12-30 on an S21+, over USB, in Settings. 5 measurements for Veincast, on the virtual display, and 3 for adb:
 
-| | `veincast agent` | adb puro |
+| | `veincast agent` | plain adb |
 |---|---|---|
-| Ler a tela | 60 a 75 ms | 2,5 s (`uiautomator dump`) |
-| Screenshot | 55 a 110 ms | 1,5 s (`screencap -p`) |
+| Read the screen | 60 to 75 ms | 2.5 s (`uiautomator dump`) |
+| Screenshot | 55 to 110 ms | 1.5 s (`screencap -p`) |
 
-Uma ação com `-s` leva cerca de 1 s, porque espera a tela nova ficar estável. A primeira chamada demora mais (0,9 s na tela real), porque envia e inicia o auxiliar.
+An action with `-s` takes about 1 s, because it waits for the new screen to settle. The first call takes longer (0.9 s on the real screen), because it sends and starts the helper.
 
-Comandos: `open`, `snapshot`, `tap`, `type`, `key`, `scroll`, `swipe`, `wait`, `screenshot`, `apps` e `close`. Veja `out/veincast agent --help`. Com vários aparelhos, use `ANDROID_SERIAL`.
+Commands: `open`, `snapshot`, `tap`, `type`, `key`, `scroll`, `swipe`, `wait`, `screenshot`, `apps` and `close`. See `out/veincast agent --help`. With several devices, use `ANDROID_SERIAL`.
 
-Para ensinar o seu agente, dê a ele a skill [`skills/veincast-agent`](skills/veincast-agent/SKILL.md). Os detalhes estão em [Como o agente funciona](#como-o-agente-funciona).
+To teach your agent, give it the skill [`skills/veincast-agent`](skills/veincast-agent/SKILL.md). The details are in [How the agent works](#how-the-agent-works).
 
-## Mais rápido que o scrcpy
+## Faster than scrcpy
 
-Medido em 30/12/2026, em 1080x2400, contra o scrcpy 5.2 no modo padrão (VA-API). Com o celular em economia de energia, 60 Hz, 2 rodadas por cliente e um jogo aberto no PC:
-
-| | Veincast | scrcpy | |
-|---|---|---|---|
-| Da rolagem até a imagem mudar, mediana / p95 | 46,2 / 55,6 ms | 59,2 / 66,0 ms | -22% / -16% |
-| Do pacote até a tela, mediana / p95 | 2,5 / 4,9 ms | 3,3 / 5,9 ms | -24% / -17% |
-| Da abertura até a imagem | 861 ms | 1123 ms | -23% |
-
-Com um vídeo repetido, sem o celular e sem o jogo:
+Measured on 2026-12-30, at 1080x2400, against scrcpy 5.2 in its default mode (VA-API). With the phone in power saving mode, 60 Hz, 2 runs per client and a game open on the PC:
 
 | | Veincast | scrcpy | |
 |---|---|---|---|
-| CPU a 60 fps, por segundo | 28 ms | 59 ms | -53% |
-| CPU parado, por segundo | 6 ms | 20 ms | -70% |
-| Memória (PSS) | 70 MB | 181 MB | -61% |
+| From the scroll until the picture changes, median / p95 | 46.2 / 55.6 ms | 59.2 / 66.0 ms | -22% / -16% |
+| From the packet to the screen, median / p95 | 2.5 / 4.9 ms | 3.3 / 5.9 ms | -24% / -17% |
+| From start to picture | 861 ms | 1123 ms | -23% |
 
-O que pesa contra:
+With a replayed video, without the phone and without the game:
 
-- A maior parte do ganho na reação vem do encoder do celular, que o Veincast põe em modo rápido. Em troca, a imagem em movimento fica um pouco mais grossa.
-- São poucas rodadas com o celular, em um só aparelho e um só PC.
-- Com o vídeo gravado, contando até a GPU terminar, a mediana empata (2,1 ms) e o scrcpy ganha no p95 (2,8 contra 3,7 ms).
+| | Veincast | scrcpy | |
+|---|---|---|---|
+| CPU at 60 fps, per second | 28 ms | 59 ms | -53% |
+| CPU when idle, per second | 6 ms | 20 ms | -70% |
+| Memory (PSS) | 70 MB | 181 MB | -61% |
 
-As tabelas completas e os dados brutos estão em [`tools/bench/resultados`](tools/bench/resultados/2026-12-30/README.md), e o método em [`tools/bench`](tools/bench/README.md).
+What counts against it:
 
-## Usar
+- Most of the gain in reaction time comes from the phone's encoder, which Veincast puts in a fast mode. In exchange, the picture is a little coarser in motion.
+- There are few runs with the phone, on only one device and one PC.
+- With the recorded video, counting until the GPU is done, the median is a tie (2.1 ms) and scrcpy wins at p95 (2.8 against 3.7 ms).
+
+The full tables and the raw data are in [`tools/bench/results`](tools/bench/results/2026-12-30/README.md), and the method is in [`tools/bench`](tools/bench/README.md).
+
+## Usage
 
 ```sh
 blood build veincast.main --release -o out/veincast
-out/veincast            # espelha o aparelho
+out/veincast            # mirrors the device
 out/veincast --help
 ```
 
-O programa procura o servidor em `server/`, ao lado da pasta do binário, ou em `$VEINCAST_SERVER`.
+The program looks for the server in `server/`, next to the folder of the binary, or in `$VEINCAST_SERVER`.
 
-Atalhos do scrcpy, com Alt esquerdo ou Super: `Alt+H` início, `Alt+B` voltar, `Alt+S` recentes, `Alt+V` colar, `Alt+←/→` girar a janela, `Alt+F` tela cheia, `Alt+Q` sair. Os nossos:
+The scrcpy shortcuts, with left Alt or Super: `Alt+H` home, `Alt+B` back, `Alt+S` recents, `Alt+V` paste, `Alt+←/→` rotate the window, `Alt+F` full screen, `Alt+Q` quit. Our own:
 
-- `Alt+L`: trava o toque, com moldura vermelha.
-- `Alt+E`: corta ou mostra as barras pretas. `--keep-bars` começa sem cortar.
-- `Alt+W`: ajusta a janela à imagem, também no Hyprland.
-- `pkill -USR1 -x veincast` ajusta a janela e `pkill -USR2 -x veincast` trava, para uso em uma barra.
+- `Alt+L`: locks touch, with a red frame.
+- `Alt+E`: crops or shows the black bars. `--keep-bars` starts without cropping.
+- `Alt+W`: fits the window to the picture, also on Hyprland.
+- `pkill -USR1 -x veincast` fits the window and `pkill -USR2 -x veincast` locks, for use in a bar.
 
-Opções que não são óbvias:
+Options that are not obvious:
 
-- `--power-saving`: usa os padrões do servidor. Gasta menos bateria, com mais atraso.
-- `--video-encoder=NOME` e `--video-codec-options=chave[:tipo]=valor,...`: os seus valores vencem os nossos.
-- `--software-decoder`: decodifica na CPU, sem Vulkan.
-- `--tcpip[=[+]IP[:PORTA]]`: conecta pela rede (Wi-Fi, Tailscale; porta 5555). Sem endereço, passa o aparelho do cabo para o Wi-Fi. `+` reconecta.
-- `--keep-active`: mantém o aparelho acordado também na bateria.
+- `--power-saving`: uses the server's defaults. Uses less battery, with more delay.
+- `--video-encoder=NAME` and `--video-codec-options=key[:type]=value,...`: your values win over ours.
+- `--software-decoder`: decodes on the CPU, without Vulkan.
+- `--tcpip[=[+]IP[:PORT]]`: connects over the network (Wi-Fi, Tailscale; port 5555). Without an address, it moves the device from the cable to Wi-Fi. `+` reconnects.
+- `--keep-active`: keeps the device awake on battery too.
 
-## Estado
+## Status
 
-Feito no Linux e testado em um Galaxy S21+ (Android 15), por USB:
+Made on Linux and tested on a Galaxy S21+ (Android 15), over USB:
 
-- Vídeo H.264 na GPU, com o decoder em Blood puro como reserva. Troca de tamanho e de cor.
-- Clique, rolagem, teclado com acentos, atalhos, trava e giro da janela.
-- Janela no Hyprland: flutua, centraliza e toma a forma do celular.
-- `veincast agent`: todos os comandos. Ainda sem teste: outro aparelho, e a tela virtual com o celular bloqueado ou fora do cabo.
-- Túnel por `adb reverse` e por `adb forward`, e tela virtual (`--new-display`).
+- H.264 video on the GPU, with the pure Blood decoder as a fallback. Changes of size and color.
+- Click, scroll, keyboard with accents, shortcuts, lock and window rotation.
+- Window on Hyprland: floats, centers and takes the shape of the phone.
+- `veincast agent`: all commands. Not tested yet: another device, and the virtual display with the phone locked or off the cable.
+- Tunnel through `adb reverse` and `adb forward`, and virtual display (`--new-display`).
 
-Escrito, mas ainda sem teste:
+Written, but not tested yet:
 
-- Som: o fluxo abre e toca, mas ninguém ouviu ainda.
-- `--tcpip` e a troca de encoder após uma recusa: só com um adb simulado.
-- Área de transferência nos dois sentidos, pinça, tela de toque e giro do aparelho.
-- Tela cheia, pausa, `-S`, `-w`, `--crop` e fechar pelo botão da janela.
-- GPU AMD ou Intel.
+- Sound: the stream opens and plays, but nobody has listened to it yet.
+- `--tcpip` and the change of encoder after a refusal: only with a simulated adb.
+- Clipboard in both directions, pinch, touch screen and device rotation.
+- Full screen, pause, `-S`, `-w`, `--crop` and closing with the window button.
+- AMD or Intel GPU.
 
-Problema aberto: em 1 de mais de 100 sessões de teste, o servidor ignorou todos os comandos. A causa é desconhecida.
+Open problem: in 1 of more than 100 test sessions, the server ignored all commands. The cause is unknown.
 
-Falta: gravação, câmera, gamepad, teclado e mouse UHID, soltar arquivos, H.265 e AV1, macOS e Windows.
+Missing: recording, camera, gamepad, UHID keyboard and mouse, file drop, H.265 and AV1, macOS and Windows.
 
-## Como funciona
+## How it works
 
-| Pasta | O que é |
+| Folder | What it is |
 |---|---|
-| `app/` | O cliente: `adb` e `server` (conexão), `link` (sockets), `video`, `audio`, `input`, `keys`, `screen`, `control` (mensagens) |
-| `agent/` | O auxiliar do `veincast agent` no celular; o lado do PC é `app/agent.blood` |
-| `pkg/gpu/` | O decoder H.264 com Vulkan Video, por FFI |
-| `pkg/sdl/` | As funções do SDL3 que usamos, por FFI, sem código C |
-| `pkg/transfuse/` | O decoder H.264 do [transfuse](https://github.com/oglassdev/transfuse) (commit `c250ee5`), em Blood puro |
-| `server/` | O servidor oficial, a licença do scrcpy e o auxiliar compilado |
-| `tools/decode/` | Mede o decoder e grava o resultado para comparar com o FFmpeg |
-| `tools/bench/` | Compara o Veincast com o scrcpy original |
+| `app/` | The client: `adb` and `server` (connection), `link` (sockets), `video`, `audio`, `input`, `keys`, `screen`, `control` (messages) |
+| `agent/` | The `veincast agent` helper on the phone; the PC side is `app/agent.blood` |
+| `pkg/gpu/` | The H.264 decoder with Vulkan Video, through FFI |
+| `pkg/sdl/` | The SDL3 functions that we use, through FFI, without C code |
+| `pkg/transfuse/` | The H.264 decoder from [transfuse](https://github.com/oglassdev/transfuse) (commit `c250ee5`), in pure Blood |
+| `server/` | The official server, the scrcpy license and the compiled helper |
+| `tools/decode/` | Measures the decoder and writes the result to compare with FFmpeg |
+| `tools/bench/` | Compares Veincast with the original scrcpy |
 
-Uma thread lê e decodifica o vídeo e deixa só o quadro mais novo para a principal, que cuida da janela. Som, envio e recebimento têm uma thread cada.
+One thread reads and decodes the video and leaves only the newest frame for the main thread, which takes care of the window. Sound, sending and receiving have one thread each.
 
-### Decisões
+### Decisions
 
-- **SDL3 e não o pacote `ui`**: aceita YUV direto, dá áudio e entrada, e é o que o scrcpy usa.
-- **Som em PCM** (`audio_codec=raw`): custa 1,5 Mbit/s e dispensa o decoder de Opus, que não existe em Blood.
-- **Cópia do transfuse**: ele só decodifica arquivos inteiros. O `h264/decode/live.blood` é nosso e decodifica um quadro por vez, sem atraso. Não aceita quadros B, que o servidor não pede. Tiramos os encoders, o HEVC e os testes.
-- **3 linhas de macroblocos em paralelo, no máximo**: os anéis do transfuse guardam 4 linhas; com 4 threads, a imagem sai errada de vez em quando.
-- **Vulkan Video e não NVDEC**: tem o mesmo atraso aqui e também existe em AMD e Intel. A imagem é desenhada onde foi decodificada, sem passar pela CPU. Se falhar, o decoder em Blood assume.
-- **Encoder**: usa `OMX.Exynos.AVC.Encoder` quando o celular tem, com `operating-rate=32767` e sem quadros-chave periódicos. Se ele recusar, tenta o do aparelho e depois o padrão do servidor. O que funcionou fica em `~/.cache/veincast`, por aparelho e versão do Android. Depois de um erro no vídeo, o cliente pede uma imagem completa.
-- **Limite da Samsung**: o encoder derruba o servidor se os argumentos passarem de 255 bytes. O Veincast tira primeiro as opções dele e avisa.
-- **Arquivos no celular**: o servidor fica em `/data/local/tmp/veincast` e só é enviado se faltar ou mudar. A pasta é somente leitura, para a limpeza do servidor não apagar o arquivo; para apagar, use `chmod 755` antes.
+- **SDL3 and not the `ui` package**: it takes YUV directly, gives audio and input, and is what scrcpy uses.
+- **Sound as PCM** (`audio_codec=raw`): costs 1.5 Mbit/s and needs no Opus decoder, which does not exist in Blood.
+- **A copy of transfuse**: it only decodes whole files. `h264/decode/live.blood` is ours and decodes one frame at a time, without delay. It does not accept B-frames, which the server does not ask for. We removed the encoders, HEVC and the tests.
+- **At most 3 rows of macroblocks in parallel**: the transfuse rings hold 4 rows; with 4 threads, the picture comes out wrong now and then.
+- **Vulkan Video and not NVDEC**: it has the same delay here and also exists on AMD and Intel. The picture is drawn where it was decoded, without a trip through the CPU. If it fails, the Blood decoder takes over.
+- **Encoder**: uses `OMX.Exynos.AVC.Encoder` when the phone has it, with `operating-rate=32767` and no periodic key frames. If it refuses, Veincast tries the device's own and then the server's default. The one that worked is kept in `~/.cache/veincast`, per device and Android version. After an error in the video, the client asks for a full picture.
+- **Samsung limit**: the encoder brings the server down if the arguments are longer than 255 bytes. Veincast drops its own options first and tells you.
+- **Files on the phone**: the server is kept in `/data/local/tmp/veincast` and is sent only if it is missing or has changed. The folder is read-only, so that the server's cleanup does not delete the file; to delete it, use `chmod 755` first.
 
-### Como o agente funciona
+### How the agent works
 
-- **Auxiliar no celular** (`agent/`, em Java): um `.jar` iniciado com `app_process`, como o servidor do scrcpy. Usa o `UiAutomation`, a mesma API do `uiautomator`, mas fica vivo entre as chamadas. Sai após 10 minutos sem uso.
-- **Tela virtual**: uma só, do tamanho da tela real, criada no primeiro `open` e reaproveitada. Sem ela, os comandos falham em vez de ir para a tela real. O teclado não aparece. Se o app já estava aberto na tela real, o `open` o leva para a virtual.
-- **Ver o agente trabalhar**: o snapshot mostra `display=N`; `veincast --display-id N` deve espelhar essa tela (sem teste).
-- **Só um por vez**: o Android aceita um cliente do `UiAutomation`. Com o auxiliar vivo, `uiautomator dump`, Appium e semelhantes falham.
-- **Acessibilidade**: com o auxiliar vivo, os apps podem ver a acessibilidade como ligada. Alguns apps de banco podem reclamar.
-- **Acesso**: o auxiliar só atende o usuário do adb. Os outros apps do celular são recusados.
-- **Refs**: as listas reaproveitam as linhas, então um ref confere o texto antes do toque e falha se ele mudou. Se só os números mudaram e o lugar é o mesmo (um relógio), vale.
-- **Conexão**: o CLI fala direto com o servidor do adb (porta 5037), sem iniciar processos nem abrir portas.
+- **Helper on the phone** (`agent/`, in Java): a `.jar` started with `app_process`, like the scrcpy server. It uses `UiAutomation`, the same API as `uiautomator`, but stays alive between calls. It exits after 10 minutes without use.
+- **Virtual display**: only one, the size of the real screen, created on the first `open` and used again. Without it, commands fail instead of going to the real screen. The keyboard does not appear. If the app was already open on the real screen, `open` moves it to the virtual one.
+- **Watch the agent work**: the snapshot shows `display=N`; `veincast --display-id N` should mirror that display (not tested).
+- **One at a time**: Android accepts one `UiAutomation` client. While the helper is alive, `uiautomator dump`, Appium and the like fail.
+- **Accessibility**: while the helper is alive, apps can see accessibility as turned on. Some banking apps may complain.
+- **Access**: the helper serves only the adb user. Other apps on the phone are refused.
+- **Refs**: lists reuse their rows, so a ref checks the text before the tap and fails if it has changed. If only the numbers changed and the place is the same (a clock), it is valid.
+- **Connection**: the CLI talks directly to the adb server (port 5037), without starting processes or opening ports.
 
-O `.jar` pronto fica em `server/`. Para compilar após mudar `agent/`, com um JDK e o Android SDK: `mise x java@temurin-25 -- agent/build.sh`.
+The compiled `.jar` is in `server/`. To build it after a change in `agent/`, with a JDK and the Android SDK: `mise x java@temurin-25 -- agent/build.sh`.
 
-### Detalhes do desempenho
+### Performance details
 
-Da captura até o PC são 9,3 ms, contra 18,1 ms com o encoder padrão. Em movimento, a imagem fica um pouco mais grossa (QP 22 contra 19); `-b 12M` deve compensar.
+From the capture to the PC it takes 9.3 ms, against 18.1 ms with the default encoder. In motion, the picture is a little coarser (QP 22 against 19); `-b 12M` should make up for it.
 
-O resto do atraso é do celular. Com 120 Hz a estimativa é cortar mais 15 a 18 ms, sem medição ainda: a economia de energia prende a tela em 60 Hz.
+The rest of the delay is in the phone. At 120 Hz the estimate is a further cut of 15 to 18 ms, not measured yet: power saving holds the screen at 60 Hz.
 
-O decoder em Blood e o da GPU dão resultado idêntico ao do FFmpeg, bit a bit. Muitas telas virtuais em sequência travam a interface do celular (aconteceu com 20 em um minuto): nos testes, use poucas e com pausa.
+The Blood decoder and the GPU one give the same result as FFmpeg, bit for bit. Many virtual displays in a row hang the phone's interface (it happened with 20 in one minute): in tests, use few, with pauses.
 
 ```sh
 ffmpeg -i video.mp4 -c:v libx264 -bf 0 -x264-params aud=1 a.h264
 blood build decode.main --release -o out/decode && out/decode a.h264 a.yuv
 ```
 
-## Protocolo
+## Protocol
 
-- Documentação: [`doc/develop.md`](https://github.com/Genymobile/scrcpy/blob/master/doc/develop.md) do scrcpy.
-- O protocolo é interno e muda entre versões. O servidor recusa um cliente de versão diferente, então a versão do servidor fica fixa aqui. A mais nova em 30/12/2026 é a v5.2, mas o texto da documentação descreve a 4.0: confira no código da versão escolhida.
-- Até três sockets, abertos nesta ordem: vídeo, áudio e controle.
+- Documentation: scrcpy's [`doc/develop.md`](https://github.com/Genymobile/scrcpy/blob/master/doc/develop.md).
+- The protocol is internal and changes between versions. The server refuses a client of a different version, so the server version is fixed here. The newest on 2026-12-30 is v5.2, but the text of the documentation describes 4.0: check the code of the version you choose.
+- Up to three sockets, opened in this order: video, audio and control.
 
-## Licença
+## License
 
-O código do Veincast é [0BSD](LICENSE): use, mude, venda e distribua como quiser, sem precisar dar crédito.
+The Veincast code is [0BSD](LICENSE): use, change, sell and distribute it as you like, with no need to give credit.
 
-O que veio de terceiros mantém a licença original, com os créditos em [`NOTICE`](NOTICE):
+What came from third parties keeps its original license, with the credits in [`NOTICE`](NOTICE):
 
-- **scrcpy**: Apache-2.0, em `server/LICENSE`. Vale para o servidor e para o que o cliente deriva dele. O Veincast é um port não oficial.
-- **transfuse**: MIT, em `pkg/transfuse/LICENSE`.
+- **scrcpy**: Apache-2.0, in `server/LICENSE`. It covers the server and what the client derives from it. Veincast is an unofficial port.
+- **transfuse**: MIT, in `pkg/transfuse/LICENSE`.
 
-## Ambiente
+## Environment
 
-- Blood 0.0.28, conforme definido em `workspace.blood`.
-- O programa procura o `adb` em `~/Android/Sdk/platform-tools`. Para indicar outro caminho, use `$ADB`.
-- SDL3 do sistema. O Blood avisa que o Clang 23.1.5 tem um erro de vetorização em `-O2`; a comparação com o FFmpeg não mostrou problema.
-- Referências: `blood guide` e `blood guide std`.
+- Blood 0.0.28, as set in `workspace.blood`.
+- The program looks for `adb` in `~/Android/Sdk/platform-tools`. For another path, use `$ADB`.
+- SDL3 from the system. Blood warns that Clang 23.1.5 has a vectorization bug at `-O2`; the comparison with FFmpeg showed no problem.
+- References: `blood guide` and `blood guide std`.

@@ -1,13 +1,13 @@
-# Marca do Veincast
+# The Veincast brand
 
-Um V de fitas de papel, todo em vermelho de sangue.
+A V made of paper ribbons, all in blood red.
 
-- `fonte.png`: a arte, feita no gerador de imagens do Codex, com o fundo já recortado. É azul com a dobra vermelha; o `gerar.py` troca as cores.
-- `gerar.py`: grava `icone/`, `logo.svg` e `logo-escuro.svg`. Com uma pasta como argumento, também desenha o ícone nas cores dos temas do Omarchy instalados.
-- `palavra.txt`: o nome em curvas, na fonte Gabarito (licença OFL).
+- `source.png`: the art, made with Codex's image generator, with the background already cut out. It is blue with a red fold; `generate.py` changes the colors.
+- `generate.py`: writes `icon/`, `logo.svg` and `logo-dark.svg`. With a folder as an argument, it also draws the icon in the colors of the installed Omarchy themes.
+- `wordmark.txt`: the name as curves, in the Gabarito typeface (OFL license).
 
-## Tamanhos
+## Sizes
 
-- **48 px ou mais**: a arte (`icone/veincast-*.png`).
-- **16 a 32 px, e o ícone do projeto no Sheltie**: as formas chapadas (`icone/veincast-small.svg`).
-- **Tema do Omarchy**: `icone/veincast.svg.tpl`. Ainda não está instalado: vai para `~/.config/omarchy/icons/papercraft/` com o nome do `.desktop` do app.
+- **48 px or more**: the art (`icon/veincast-*.png`).
+- **16 to 32 px, and the project icon in Sheltie**: the flat shapes (`icon/veincast-small.svg`).
+- **Omarchy theme**: `icon/veincast.svg.tpl`. Not installed yet: it goes in `~/.config/omarchy/icons/papercraft/`, with the name of the app's `.desktop` file.

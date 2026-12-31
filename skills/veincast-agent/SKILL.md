@@ -12,9 +12,9 @@ Apps open on a background screen that nobody sees, so the user can go on using t
 ```sh
 veincast agent open com.android.settings -s
 veincast agent tap e5 -s
-veincast agent type "ação" -r e10 --enter -s
+veincast agent type "café" -r e10 --enter -s
 veincast agent scroll down -s
-veincast agent wait --text "Entrar"
+veincast agent wait --text "Sign in"
 veincast agent key back
 veincast agent close
 ```
