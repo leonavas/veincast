@@ -18,7 +18,13 @@ pub fn on_hyprland() -> bool needs { std.sys.Env } { std.sys.Env.var("HYPRLAND_I
 
 /// Hyprland ignores the sizes that a window asks for itself, so ask through `hyprctl`. Slow, thus on its own thread.
 pub fn run(asks: std.sync.Channel<Ask>) needs { std.sys.Process, std.tasks.Tasks } {
+    float_window()
     let _: Option<()> = try serve(asks)
+}
+
+/// Floats our window the moment it maps, so Hyprland never tiles it big before we shrink it.
+priv fn float_window() needs { std.sys.Process } {
+    let _ = eval("hl.window_rule({ name = \"veincast\", match = { class = \"^veincast$\" }, float = true })")
 }
 
 priv fn serve(asks: std.sync.Channel<Ask>) needs { std.sys.Process, std.tasks.Tasks } fails { std.sync.ChannelClosed, std.tasks.Cancelled } {
@@ -73,6 +79,8 @@ priv fn find() -> Option<Client> needs { std.sys.Process } {
 }
 
 priv fn dispatch(lua: str) needs { std.sys.Process } { let _ = hyprctl(["dispatch", lua.clone()]) }
+
+priv fn eval(lua: str) -> str needs { std.sys.Process } { hyprctl(["eval", lua.clone()]) }
 
 priv fn hyprctl(args: [str]) -> str needs { std.sys.Process } {
     let c = std.sys.command("hyprctl")
