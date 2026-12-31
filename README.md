@@ -111,7 +111,12 @@ blood build decode.main --release -o out/decode && out/decode a.h264 a.yuv
 
 ## Licença
 
-O scrcpy é Apache-2.0. Como isto é um port, o texto da licença e os avisos de copyright dele acompanham o projeto, inclusive na distribuição do servidor. O projeto se apresenta como port não oficial. O transfuse é MIT, com a licença em `pkg/transfuse/LICENSE`. A licença do Veincast ainda não foi escolhida.
+O código do Veincast é [0BSD](LICENSE): use, mude, venda e distribua como quiser, sem precisar dar crédito.
+
+O que veio de terceiros mantém a licença original, com os créditos em [`NOTICE`](NOTICE):
+
+- **scrcpy**: Apache-2.0, em `server/LICENSE`. Vale para o servidor e para o que o cliente deriva dele. O Veincast é um port não oficial.
+- **transfuse**: MIT, em `pkg/transfuse/LICENSE`.
 
 ## Ambiente
 

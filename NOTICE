@@ -1,0 +1,19 @@
+Veincast
+Copyright (c) 2026 leonavas
+
+The original work in this repository is under the BSD Zero Clause License
+(LICENSE). The third-party parts below keep their own licenses.
+
+scrcpy - https://github.com/Genymobile/scrcpy
+  Copyright (C) 2018 Genymobile
+  Copyright (C) 2018-2026 Romain Vimont
+  Apache License 2.0, in server/LICENSE.
+  - server/scrcpy-server-v5.2 is the official binary, unmodified.
+  - The client in app/ is an unofficial port of the scrcpy client, rewritten
+    in Blood and modified. What derives from scrcpy stays under Apache-2.0.
+  - tools/bench/scrcpy.patch changes scrcpy source files.
+
+transfuse - https://github.com/oglassdev/transfuse
+  Copyright (c) 2026 oglassdev
+  MIT License, in pkg/transfuse/LICENSE.
+  - pkg/transfuse/ is a modified copy of commit c250ee5.
