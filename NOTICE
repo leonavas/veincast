@@ -11,7 +11,6 @@ scrcpy - https://github.com/Genymobile/scrcpy
   - server/scrcpy-server-v5.2 is the official binary, unmodified.
   - The client in app/ is an unofficial port of the scrcpy client, rewritten
     in Blood and modified. What derives from scrcpy stays under Apache-2.0.
-  - tools/bench/scrcpy.patch changes scrcpy source files.
 
 transfuse - https://github.com/oglassdev/transfuse
   Copyright (c) 2026 oglassdev

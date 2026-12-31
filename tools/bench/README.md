@@ -1,14 +1,8 @@
-# Compare with scrcpy
+# How we compared with scrcpy
 
-Measures Veincast and the original scrcpy 5.2 client on the same PC, with the same options: 8 Mbit/s, H.264, no sound.
+The method behind the numbers in [`results`](results/2026-12-30/README.md): Veincast and the original scrcpy 5.2 client on the same PC, with the same options: 8 Mbit/s, H.264, no sound.
 
-```sh
-tools/bench/bench.py                # everything: about 4 min, with the phone on USB
-tools/bench/bench.py --no-phone     # only the recorded video, about 2 min
-tools/bench/bench.py --runs 10 --json /tmp/r.json
-```
-
-Needs `sway`, `ffmpeg`, `ninja`, `git`, `uv` (or `meson`), `adb`, Blood, and the SDL3 and FFmpeg headers. The scrcpy clone is expected in `/work/veincast-ref/scrcpy`; use `--scrcpy` for another path or a URL. The first use builds scrcpy in `/tmp/veincast-bench`. Veincast is built again each time, in a copy.
+The script that measured them is no longer in the repository. To repeat the measurements, get it from [commit `5c55b11`](https://github.com/leonavas/veincast/tree/5c55b11/tools/bench), with `finish.c` and `scrcpy.patch`.
 
 ## What is measured
 

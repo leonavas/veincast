@@ -125,7 +125,7 @@ Missing: recording, camera, gamepad, UHID keyboard and mouse, file drop, H.265 a
 | `pkg/transfuse/` | The H.264 decoder from [transfuse](https://github.com/oglassdev/transfuse) (commit `c250ee5`), in pure Blood |
 | `server/` | The official server, the scrcpy license and the compiled helper |
 | `tools/decode/` | Measures the decoder and writes the result to compare with FFmpeg |
-| `tools/bench/` | Compares Veincast with the original scrcpy |
+| `tools/bench/` | The method and the results of the comparison with the original scrcpy |
 
 One thread reads and decodes the video and leaves only the newest frame for the main thread, which takes care of the window. Sound, sending and receiving have one thread each.
 

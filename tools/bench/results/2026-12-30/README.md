@@ -55,4 +55,4 @@ From the capture until the arrival at the PC, 2 sessions of 17 s each, median of
 
 ## Files
 
-Output of `bench.py --json`: `replay` is the recorded video, `finish` waits for the GPU, `load` is CPU and memory, `phone` is the phone. `latency` is from the packet to the present, `input` is from the scroll to the picture, `device` is the share of the phone and the cable.
+The raw samples, as JSON: `replay` is the recorded video, `finish` waits for the GPU, `load` is CPU and memory, `phone` is the phone. `latency` is from the packet to the present, `input` is from the scroll to the picture, `device` is the share of the phone and the cable.
