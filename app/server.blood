@@ -32,9 +32,13 @@ pub struct Kit {
 }
 
 pub fn Kit.find() -> Kit needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { veincast.adb.Trouble } {
+    Kit { jar: find_jar()?, cache: cache_place() }
+}
+
+pub fn cache_place() -> Option<str> needs { std.sys.Env } {
     let base = std.sys.Env.var("XDG_CACHE_HOME")
     if base is .None && std.sys.Env.var("HOME") is .Some(home) { base = .Some("$home/.cache") }
-    Kit { jar: find_jar()?, cache: if base is .Some(b) && b.starts_with("/") { .Some("$b/veincast") } else { .None } }
+    if base is .Some(b) && b.starts_with("/") { .Some("$b/veincast") } else { .None }
 }
 
 /// How hard to push the encoder, from fast to what every device takes.
@@ -337,13 +341,15 @@ priv fn Session.greet(s: Session) -> Option<str> needs { std.sys.Net } {
     .Some(std.text.from_utf8_slice(b.view_of()[..n]) ?? "Android")
 }
 
-pub fn find_jar() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { veincast.adb.Trouble } {
-    if std.sys.Env.var("VEINCAST_SERVER") is .Some(p) { return p.clone() }
-    let name = "scrcpy-server-v$VERSION"
+pub fn find_jar() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { veincast.adb.Trouble } { find_beside("scrcpy-server-v$VERSION", "VEINCAST_SERVER")? }
+
+/// A file that comes with the program, unless the environment says where it is.
+pub fn find_beside(name: str, variable: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { veincast.adb.Trouble } {
+    if std.sys.Env.var(variable) is .Some(p) { return p.clone() }
     let me = std.sys.Process.self_path() ?? ""
     let here = std.path.parent(me) ?? "."
     for p in ["$here/$name", "$here/../server/$name", "$here/../share/veincast/$name"] { if std.sys.Fs.exists(p) ?? false { return p.clone() } }
-    fail veincast.adb.Trouble { what: "cannot find $name beside the program: set VEINCAST_SERVER" }
+    fail veincast.adb.Trouble { what: "cannot find $name beside the program: set $variable" }
 }
 
 priv fn session_id() -> str needs { std.sys.Random } {
@@ -468,7 +474,7 @@ priv fn has_left(mut child: std.sys.IoChild) -> Option<Option<u8>> {
 }
 
 /// Waits up to `ms` for something to read, a connection or the end of `fd`.
-priv fn has_input(fd: std.os.Fd, ms: u64) -> bool needs { std.sys.Poll } {
+pub fn has_input(fd: std.os.Fd, ms: u64) -> bool needs { std.sys.Poll } {
     let p = std.sys.Poll.open() ?? return false
     defer { let _ = try std.sys.Poll.close(mut p) }
     let events: Vec<std.sys.PollEvent> = []
