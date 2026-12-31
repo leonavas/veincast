@@ -1,0 +1,238 @@
+/// `veincast agent`: reads and controls the device for programs, without a window. The work is done by
+/// `agent/` on the device, which stays there between calls. This side finds it, starts it and talks to it.
+namespace veincast.agent
+
+priv const JAR: str = "veincast-agent.jar"
+priv const REMOTE: str = "/data/local/tmp/veincast-agent"
+priv const SOCKET: str = "localabstract:veincast-agent"
+
+priv const DONE: u8 = 0
+priv const OTHER_VERSION: u8 = 2
+priv const PATIENCE_MS: u64 = 20_000
+
+@derive(cli.Command)
+@cli.Command(name: "veincast agent", version: "0.1.0", about: "Reads and controls an Android device from a program, on a background screen that nobody sees. All places are in the pixels of a screenshot.", after_help: "Apps open in the background, so begin with open. With --phone, a command goes to the phone's own screen.\nSet ANDROID_SERIAL to choose between several devices.")
+priv enum Order {
+    @cli.Command(help: "Print what is on the screen as text, with a ref for all that can be tapped")
+    Snapshot {
+        @cli.Command(short: "p", help: "Use the phone's own screen, not the background") phone: bool,
+        @cli.Command(help: "Include the keyboard and the bars of the system") all: bool,
+        @cli.Command(help: "Say where things are: left,top,right,bottom") bounds: bool,
+    },
+    @cli.Command(help: "Save a picture of the screen and print its path")
+    Screenshot {
+        @cli.Command(short: "p", help: "Use the phone's own screen, not the background") phone: bool,
+        @cli.Command(short: "o", value_name: "FILE", help: "Where to save the JPEG (default: screen.jpg in the cache)") out: Option<str>,
+        @cli.Command(help: "All pixels. Places in it do not fit the other commands") full: bool,
+    },
+    @cli.Command(help: "Tap a ref of the last snapshot, or a place")
+    Tap {
+        @cli.Command(short: "p", help: "Use the phone's own screen, not the background") phone: bool,
+        @cli.Command(positional: true, value_name: "REF") target: Option<str>,
+        @cli.Command(value_name: "X") x: Option<u64>,
+        @cli.Command(value_name: "Y") y: Option<u64>,
+        @cli.Command(default: "40", value_name: "MS", help: "How long to hold it; 800 is a long press") hold: u64,
+        @cli.Command(default: "1", value_name: "N", help: "How many times") count: u64,
+        @cli.Command(short: "s", help: "Print the new snapshot") snapshot: bool,
+    },
+    @cli.Command(help: "Replace the text of a field")
+    Type {
+        @cli.Command(short: "p", help: "Use the phone's own screen, not the background") phone: bool,
+        @cli.Command(positional: true, value_name: "TEXT", allow_hyphen_values: true) text: str,
+        @cli.Command(short: "r", value_name: "REF", help: "The field (default: the one with the focus)") into: Option<str>,
+        @cli.Command(help: "Keep the text that is there") append: bool,
+        @cli.Command(help: "Press Enter after it") enter: bool,
+        @cli.Command(short: "s", help: "Print the new snapshot") snapshot: bool,
+    },
+    @cli.Command(help: "Press a key: back, home, recents, enter, wakeup, volume-up and others of Android")
+    Key {
+        @cli.Command(short: "p", help: "Use the phone's own screen, not the background") phone: bool,
+        @cli.Command(positional: true, value_name: "NAME") name: str,
+        @cli.Command(short: "s", help: "Print the new snapshot") snapshot: bool,
+    },
+    @cli.Command(help: "Show what is further up, down, left or right")
+    Scroll {
+        @cli.Command(short: "p", help: "Use the phone's own screen, not the background") phone: bool,
+        @cli.Command(positional: true, value_name: "DIRECTION") direction: str,
+        @cli.Command(positional: true, value_name: "REF", help: "The list (default: the whole screen)") target: Option<str>,
+        @cli.Command(short: "s", help: "Print the new snapshot") snapshot: bool,
+    },
+    @cli.Command(help: "Move a finger from one place to another")
+    Swipe {
+        @cli.Command(short: "p", help: "Use the phone's own screen, not the background") phone: bool,
+        @cli.Command(positional: true) x1: u64,
+        @cli.Command(positional: true) y1: u64,
+        @cli.Command(positional: true) x2: u64,
+        @cli.Command(positional: true) y2: u64,
+        @cli.Command(default: "250", value_name: "MS", help: "How long it takes") ms: u64,
+        @cli.Command(short: "s", help: "Print the new snapshot") snapshot: bool,
+    },
+    @cli.Command(help: "Open an app by its package, or a link")
+    Open {
+        @cli.Command(short: "p", help: "Use the phone's own screen, not the background") phone: bool,
+        @cli.Command(positional: true, value_name: "PACKAGE|URL") what: str,
+        @cli.Command(short: "s", help: "Print the new snapshot") snapshot: bool,
+    },
+    @cli.Command(help: "List the packages that can be opened")
+    Apps,
+    @cli.Command(help: "Close the background screen and the apps on it")
+    Close,
+    @cli.Command(help: "Wait for a text, or until nothing moves")
+    Wait {
+        @cli.Command(short: "p", help: "Use the phone's own screen, not the background") phone: bool,
+        @cli.Command(value_name: "TEXT", help: "Any part of it, in any case") text: Option<str>,
+        @cli.Command(help: "Wait until the text is gone") gone: bool,
+        @cli.Command(default: "10000", value_name: "MS") timeout: u64,
+    },
+}
+
+pub fn serve() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    try {
+        let args = std.os.args()
+        let order = cli.parse<Order>(args.slice(1, args.len()))?
+        run(order)?
+        0
+    } catch {
+        veincast.adb.Trouble { what } => { std.sys.Stdio.eprintln("veincast: $what"); 1 },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("veincast: cannot write the result"); 1 },
+        u => cli.report(u),
+    }
+}
+
+priv fn run(o: Order) needs { std.sys.Host, std.tasks.Tasks } fails { veincast.adb.Trouble, std.sys.IoError } {
+    let patience = PATIENCE_MS
+    let words: Vec<str> = match o {
+        .Snapshot { all, bounds, .. } => ["snapshot", flag(all), flag(bounds)],
+        .Screenshot { full, .. } => ["screenshot", flag(full)],
+        .Tap { target, x, y, hold, count, snapshot, .. } => {
+            if target.is_none() && (x.is_none() || y.is_none()) { fail veincast.adb.Trouble { what: "tap needs a ref, or --x and --y" } }
+            patience += (hold + 100) * count
+            ["tap", word(target), number(x), number(y), "$hold", "$count", flag(snapshot)]
+        },
+        .Type { text, into, append, enter, snapshot, .. } => ["type", word(into), text.clone(), flag(append), flag(enter), flag(snapshot)],
+        .Key { name, snapshot, .. } => ["key", name.clone(), flag(snapshot)],
+        .Scroll { direction, target, snapshot, .. } => ["scroll", direction.clone(), word(target), flag(snapshot)],
+        .Swipe { x1, y1, x2, y2, ms, snapshot, .. } => {
+            patience += ms
+            ["swipe", "$x1", "$y1", "$x2", "$y2", "$ms", flag(snapshot)]
+        },
+        .Open { what, snapshot, .. } => ["open", what.clone(), flag(snapshot)],
+        .Apps => ["apps"],
+        .Close => ["close"],
+        .Wait { text, gone, timeout, .. } => {
+            patience += timeout
+            ["wait", word(text), flag(gone), "$timeout"]
+        },
+    }
+    let phone = match o {
+        .Snapshot { phone, .. } | .Screenshot { phone, .. } | .Tap { phone, .. } | .Type { phone, .. } | .Key { phone, .. } | .Scroll { phone, .. } | .Swipe { phone, .. } | .Open { phone, .. } | .Wait { phone, .. } => phone,
+        .Apps | .Close => false,
+    }
+    let said = ask(phone, words, patience)?
+    let .Screenshot { out, .. } = o else { std.sys.Stdio.write_out(said)?; return }
+    let path = out ?? picture_place()?
+    std.sys.Fs.write(path, said.view_of().to_vec())?
+    std.sys.Stdio.write_out("$path\n")?
+}
+
+priv fn flag(on: bool) -> str { if on { "1" } else { "0" } }
+priv fn word(s: Option<str>) -> str { if s is .Some(v) { v.clone() } else { "" } }
+priv fn number(n: Option<u64>) -> str { if n is .Some(v) { "$v" } else { "" } }
+
+priv fn picture_place() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { veincast.adb.Trouble, std.sys.IoError } {
+    let .Some(cache) = veincast.server.cache_place() else { fail veincast.adb.Trouble { what: "no place for the picture: use --out" } }
+    std.sys.Fs.make_dir_all(cache)?
+    "$cache/screen.jpg"
+}
+
+/// Why there was no answer. In all these cases the device has done nothing yet.
+priv enum Silence {
+    /// adb's own server does not run.
+    NoAdb,
+    NoDevice { what: str },
+    /// The helper does not run, or is of another version and has left.
+    NoHelper,
+}
+
+/// Gets the answer of the device, after starting whatever does not run yet.
+priv fn ask(phone: bool, words: [str], patience: u64) -> std.bytes.Bytes needs { std.sys.Host, std.tasks.Tasks } fails { veincast.adb.Trouble } {
+    let jar = veincast.server.find_beside(JAR, "VEINCAST_AGENT")?
+    let .Ok(data) = try std.sys.Fs.read(jar) else { fail veincast.adb.Trouble { what: "cannot read $jar" } }
+    let version = std.enc.hex_str(std.crypto.sha256(data))[..12].clone()
+    let serial = std.sys.Env.var("ANDROID_SERIAL")
+    let request = std.bytes.Bytes.new()
+    request.push_u32_be((words.len() + 2).to_u32())
+    push(mut request, version)
+    push(mut request, flag(phone))
+    for w in words { push(mut request, w) }
+
+    let started = false
+    let until = std.perf.now_ns()
+    loop {
+        try { return talk(serial, request, patience)? } catch {
+            Silence.NoDevice { what } => fail veincast.adb.Trouble { what: "$what (with several devices, set ANDROID_SERIAL)" },
+            Silence.NoAdb | Silence.NoHelper => {},
+            veincast.adb.Trouble { what } => fail veincast.adb.Trouble { what },
+        }
+        if !started {
+            started = true
+            start(veincast.adb.Device.find_with(veincast.adb.locate(), serial, .None)?, jar, version)?
+            until = std.perf.now_ns() + 10_000_000_000
+        } else if std.perf.now_ns() > until {
+            fail veincast.adb.Trouble { what: "the helper did not start: see $REMOTE/log on the device" }
+        }
+        let _ = try std.tasks.sleep(std.time.millis(50))
+    }
+}
+
+priv fn push(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_be(s.len().to_u32())
+    b.push_str(s)
+}
+
+priv fn start(d: veincast.adb.Device, jar: str, version: str) needs { std.sys.Process } fails { veincast.adb.Trouble } {
+    let there = "$REMOTE/$version.jar"
+    let _ = d.run(["shell", "mkdir -p $REMOTE && rm -f $REMOTE/*"])?
+    let _ = d.run(["push", jar.clone(), there.clone()])?
+    let _ = d.run(["shell", "CLASSPATH=$there setsid app_process / veincast.Agent $version </dev/null >$REMOTE/log 2>&1 &"])?
+}
+
+/// One request, over adb's server. That takes no process and no forwarded port.
+priv fn talk(serial: Option<str>, request: std.bytes.Bytes, patience: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Env, std.sys.Poll } fails { Silence, veincast.adb.Trouble } {
+    let port: u16 = 5037
+    if std.sys.Env.var("ANDROID_ADB_SERVER_PORT") is .Some(p) { port = (std.num.parse_u64(p) ?? 5037).to_u16() }
+    let made = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+    let .Ok(fd) = move made else { fail Silence.NoAdb }
+    defer std.sys.Net.close_quiet(move fd)
+    let device = if serial is .Some(s) { "host:transport:$s" } else { "host:transport-any" }
+    if (request_service(fd, device) ?? Option.Some("adb closed the connection")) is .Some(what) { fail Silence.NoDevice { what } }
+    if (request_service(fd, SOCKET) ?? Option.Some("")) is .Some(_) { fail Silence.NoHelper }
+    let lost = veincast.adb.Trouble { what: "the device closed the connection" }
+    if (try std.sys.Net.send(fd, request)).is_err() { fail lost }
+    if !veincast.server.has_input(fd, patience) { fail veincast.adb.Trouble { what: "the device did not answer in time" } }
+    let head = std.bytes.Bytes.new()
+    if !(veincast.link.read_exact(fd, mut head, 5) ?? false) { fail lost }
+    let said = std.bytes.Bytes.new()
+    if !(veincast.link.read_exact(fd, mut said, std.bytes.load_u32_be(head, 1).to_u64()) ?? false) { fail lost }
+    let status = head.view_of()[0]
+    if status == OTHER_VERSION { fail Silence.NoHelper }
+    if status != DONE { fail veincast.adb.Trouble { what: said.to_str() ?? "the device failed" } }
+    said
+}
+
+/// Asks adb's server for a service. What it says if it refuses.
+priv fn request_service(fd: std.os.Fd, name: str) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let digits = "0123456789abcdef"
+    let n = name.len()
+    let b = std.bytes.Bytes.new()
+    for shift in [12u64, 8, 4, 0] { b.push_byte(digits.byte((n >> shift) & 15)) }
+    b.push_str(name)
+    std.sys.Net.send(fd, b)?
+    b.clear()
+    if !veincast.link.read_exact(fd, mut b, 4)? { return .Some("adb closed the connection") }
+    if (b.to_str() ?? "") == "OKAY" { return .None }
+    b.clear()
+    while std.sys.Net.recv_upto(fd, mut b, 4096)? > 0 {}
+    let said = b.to_str() ?? ""
+    .Some(if said.len() > 4 { said[4..].clone() } else { said })
+}
