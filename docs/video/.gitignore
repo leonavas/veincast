@@ -1,0 +1,7 @@
+target/
+frames/
+strip.png
+onion.png
+__pycache__/
+audio/
+media/

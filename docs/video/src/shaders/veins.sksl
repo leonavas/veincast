@@ -1,0 +1,61 @@
+uniform float3 iResolution;
+uniform shader uMap;
+uniform float2 uFocus;
+uniform float2 uCenter;
+uniform float uZoom;
+uniform float uGrow;
+uniform float4 uPulse;
+uniform float uWidth;
+uniform float uBulge;
+uniform float uSplit;
+uniform float uHeat;
+uniform float uAlpha;
+uniform float3 uCoreA;
+uniform float3 uDotA;
+uniform float3 uHotA;
+uniform float3 uCoreB;
+uniform float3 uDotB;
+uniform float3 uHotB;
+
+float bump(float g, float at) {
+    float d = (g - at) / uWidth;
+    d = d > 0.0 ? d * 2.2 : d;
+    return exp(-d * d);
+}
+
+float beat(float2 p, float g) {
+    float2 near = float2(bump(g, uPulse.x) + bump(g, uPulse.y), bump(g, uPulse.z) + bump(g, uPulse.w));
+    return uHeat * (uSplit < 0.0 ? near.x + near.y : (p.y < uSplit ? near.x : near.y));
+}
+
+half4 main(float2 coord) {
+    float2 p = (coord - uCenter) / uZoom + uFocus;
+    float3 m = float3(uMap.eval(p).rgb);
+    float g = m.g * 3570.0;
+    float shown = smoothstep(0.0, 90.0, uGrow - g);
+    float b = beat(p, g);
+    float d = (m.r * 255.0 - 128.0) / 8.0 + b * uBulge * smoothstep(-3.0, 2.0, (m.r * 255.0 - 128.0) / 8.0) - (1.0 - shown) * 14.0;
+    float core = smoothstep(-0.6, 0.6, d * min(uZoom, 3.0));
+
+    float c = cos(0.42);
+    float s = sin(0.42);
+    float cell = 8.4;
+    float2 q = float2(coord.x * c + coord.y * s, -coord.x * s + coord.y * c) / cell;
+    float2 k = (floor(q) + 0.5) * cell;
+    float2 mid = float2(k.x * c - k.y * s, k.x * s + k.y * c);
+    float2 pm = (mid - uCenter) / uZoom + uFocus;
+    float3 mm = float3(uMap.eval(pm).rgb);
+    float gm = mm.g * 3570.0;
+    float heat = beat(pm, gm);
+    float halo = max(mm.b - 0.06, 0.0) * smoothstep(-40.0, 160.0, uGrow - gm);
+    float r = sqrt(halo) * cell * (0.60 + 0.22 * heat);
+    float dots = r > 0.45 ? smoothstep(0.7, -0.7, distance(coord, mid) - r) : 0.0;
+
+    bool low = uSplit >= 0.0 && p.y >= uSplit;
+    float3 dotColor = low ? uDotB : uDotA;
+    float3 coreColor = low ? mix(uCoreB, uHotB, clamp(b, 0.0, 1.0)) : mix(uCoreA, uHotA, clamp(b, 0.0, 1.0));
+    float a = max(core, dots);
+    float3 color = mix(dotColor, coreColor, core);
+    a *= uAlpha;
+    return half4(half3(color * a), half(a));
+}

@@ -1,0 +1,11 @@
+uniform float2 uCenter;
+uniform float uGlow;
+
+half4 main(float2 coord) {
+    float d = distance(coord, uCenter) / 1250.0;
+    float3 c = mix(float3(0.29, 0.027, 0.075), float3(0.11, 0.027, 0.043), smoothstep(0.0, 0.5, d));
+    c = mix(c, float3(0.043), smoothstep(0.42, 1.0, d));
+    c = mix(float3(0.043), c, uGlow);
+    float n = fract(sin(dot(coord, float2(12.9898, 78.233))) * 43758.5453) - 0.5;
+    return half4(half3(c + n / 170.0), 1.0);
+}
